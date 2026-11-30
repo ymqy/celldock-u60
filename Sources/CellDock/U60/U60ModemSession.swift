@@ -42,7 +42,6 @@ enum U60SnapshotMapper {
         snapshot.usbVendorName = usbVendorName
         snapshot.usbProductName = config.displayName
         snapshot.hardwareFamily = .unknown
-        snapshot.voiceCapability = .unknown
         // Intentionally nil: communication-only, never data-eligible, never
         // triggers USB ECM / ADB / NetworkHelper paths.
         snapshot.usbNetMode = nil
@@ -52,11 +51,34 @@ enum U60SnapshotMapper {
         snapshot.operatorName = resolveOperatorName(sim)
         snapshot.accessTechnology = radioString(payload.radio, key: "network_type")
         snapshot.registrationState = hasService(accessTechnology: snapshot.accessTechnology) ? .registered : .notRegistered
+        // Module identity from the router's device-info block, when present.
+        if let model = nonEmpty(payload.device?.model_name) {
+            snapshot.usbProductName = "\(config.displayName) (\(model))"
+        }
+        snapshot.firmwareVersion = nonEmpty(payload.device?.firmware_version)
+            ?? nonEmpty(payload.device?.integrate_version)
+        snapshot.smsServiceCenter = nonEmpty(sim?.smsc)
+        snapshot.voiceCapability = .supported(backend: .u60UDPBridge, verified: true)
         let imsRegistered = payload.ims?.registered == true
-        snapshot.voiceRegistrationState = imsRegistered ? .registered : snapshot.registrationState
-        snapshot.volteSessionAvailable = imsRegistered ? true : nil
-        snapshot.imsBearerActive = payload.ims?.registered
-        snapshot.imsMode = (payload.ims?.service_enabled == false) ? 0 : 1
+        let imsChecked = (payload.ims?.checked_at ?? 0) > 0
+        if imsRegistered {
+            snapshot.voiceRegistrationState = .registered
+            snapshot.volteSessionAvailable = true
+            snapshot.imsBearerActive = true
+            snapshot.imsMode = 1
+        } else if !imsChecked {
+            // The router has not probed IMS yet: mirror the CS registration
+            // and leave the IMS-derived switches unknown rather than wrong.
+            snapshot.voiceRegistrationState = snapshot.registrationState
+            snapshot.volteSessionAvailable = nil
+            snapshot.imsBearerActive = nil
+            snapshot.imsMode = nil
+        } else {
+            snapshot.voiceRegistrationState = snapshot.registrationState
+            snapshot.volteSessionAvailable = false
+            snapshot.imsBearerActive = false
+            snapshot.imsMode = (payload.ims?.service_enabled == true) ? 1 : 0
+        }
         snapshot.signalDBm = resolveSignalDBm(payload.radio)
         snapshot.simPhoneNumber = sim?.msisdn
         snapshot.simICCID = sim?.iccid
@@ -85,6 +107,10 @@ enum U60SnapshotMapper {
             let numericIndex = Int(id) ?? 0
             let timestamp = U60TextCodec.parseZTEDate(item.date) ?? Date()
             let body = U60TextCodec.decodeHexUCS2IfNeeded(item.content)
+            // ZTE `zte_libwms`: "0" = incoming read, "1" = incoming unread,
+            // "2" = outgoing sent, "3" = outgoing draft / unread outbox.
+            let direction: SMSDirection = (item.tag == "2" || item.tag == "3") ? .outgoing : .incoming
+            let isRead = (direction == .outgoing) || (item.tag != "1")
             let reference = ModemPDUReference(
                 storedPDU: ModemStoredPDU(
                     index: numericIndex,
@@ -104,10 +130,10 @@ enum U60SnapshotMapper {
                 body: body,
                 timestamp: timestamp,
                 rawPDUs: ["U60:\(id)"],
-                isRead: item.tag != "0",
-                readAt: item.tag != "0" ? timestamp : nil,
+                isRead: isRead,
+                readAt: isRead ? timestamp : nil,
                 firstSeenAt: timestamp,
-                direction: (item.tag == "2" || item.tag == "3") ? .outgoing : .incoming,
+                direction: direction,
                 deliveryState: nil,
                 deliveryDetail: nil,
                 simSlot: nil
@@ -116,6 +142,14 @@ enum U60SnapshotMapper {
     }
 
     // MARK: helpers
+
+    static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     static func hasService(accessTechnology: String?) -> Bool {
         guard let tech = accessTechnology?.trimmingCharacters(in: .whitespacesAndNewlines), !tech.isEmpty else {
@@ -176,11 +210,16 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     private let configStore: U60ConfigStore
     private var client: U60APIClient?
+    /// Fingerprint of the `(candidates, password, isEnabled)` triple the
+    /// current `client` was built from. Reusing the client keeps the Bearer
+    /// token, connection pool and `activeBaseURL` alive across polls.
+    private var clientConfigSignature: String?
     /// Lock-guarded internally (`NSLock`) and `@unchecked Sendable`; safe to
     /// touch from nonisolated protocol witnesses (e.g. `setCallMuted`).
     private let audioTransport = U60UDPAudioTransport()
 
     private var pollTask: Task<Void, Never>?
+    private var pollSleepTask: Task<Void, Never>?
     private var started = false
     private var lastBaseURL: URL?
 
@@ -197,6 +236,13 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private var currentAudioBaseURL: URL?
     private var isMuted = false
     private var lastCallSeq: UInt64?
+
+    /// After a local hang-up, stale `cell-hub` snapshots in flight (or a line
+    /// still `releasing`) must not bounce the call UI back open.
+    private var hangupSuppressUntil: Date = .distantPast
+    /// After a local answer, keep showing `.active` while the router's line
+    /// state catches up from `incoming`/`waiting`.
+    private var answeredGraceUntil: Date = .distantPast
 
     init(configStore: U60ConfigStore) {
         self.configStore = configStore
@@ -263,6 +309,38 @@ final class U60ModemSession: CellularModemSessionProtocol {
             candidatesProvider: { candidates },
             passwordProvider: { password }
         )
+        clientConfigSignature = Self.clientSignature(
+            candidates: candidates, password: password, isEnabled: config.isEnabled
+        )
+    }
+
+    /// Returns the existing client when the configuration is unchanged, so
+    /// the Bearer token and the active endpoint survive every poll. Only a
+    /// real `(candidates, password, isEnabled)` change rebuilds it.
+    private func ensureClient() -> U60APIClient? {
+        let config = configStore.config
+        let candidates = config.candidateBaseURLs()
+        let password = U60Keychain.loadPassword()
+        let signature = Self.clientSignature(
+            candidates: candidates, password: password, isEnabled: config.isEnabled
+        )
+        if let client, signature == clientConfigSignature {
+            return client
+        }
+        let rebuilt = U60APIClient(
+            candidatesProvider: { candidates },
+            passwordProvider: { password }
+        )
+        client = rebuilt
+        clientConfigSignature = signature
+        return rebuilt
+    }
+
+    /// The password is folded in as length + hash so its plaintext is not
+    /// duplicated into another long-lived string.
+    private static func clientSignature(candidates: [URL], password: String, isEnabled: Bool) -> String {
+        let urls = candidates.map(\.absoluteString).joined(separator: ",")
+        return "\(isEnabled)|\(urls)|\(password.count):\(password.hashValue)"
     }
 
     // MARK: polling
@@ -276,20 +354,33 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            let interval = inFastPollWindow ? 0.5 : 2.5
+            let interval = inFastPollWindow ? 0.35 : 1.2
             let smsInterval = 6.0
             let forceSMS = Date().timeIntervalSince(lastSMSSyncAt) >= smsInterval
             await pollOnce(forceSMS: forceSMS)
             if !started { break }
-            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            // Sleep as a cancellable child task so `wakePollLoop()` (dial,
+            // answer, hang-up, send) can shorten the wait to near zero.
+            let sleepTask: Task<Void, Never> = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            }
+            pollSleepTask = sleepTask
+            await sleepTask.value
+            // `wakePollLoop()` may already have cleared (and cancelled) it;
+            // only this loop assigns, and it is suspended until here.
+            pollSleepTask = nil
         }
+    }
+
+    private func wakePollLoop() {
+        pollSleepTask?.cancel()
+        pollSleepTask = nil
     }
 
     private func pollOnce(forceSMS: Bool) async {
         guard started else { return }
         guard configStore.config.isEnabled else { return }
-        rebuildClient()
-        guard let client else { return }
+        guard let client = ensureClient() else { return }
         do {
             let result = try await client.fetchCellHub()
             lastBaseURL = result.baseURL
@@ -337,13 +428,31 @@ final class U60ModemSession: CellularModemSessionProtocol {
     }
 
     private func updateCallState(calls: [U60VoiceCallItem], baseURL: URL, payload: U60CellHubPayload) {
+        var calls = calls
+        if Date() < hangupSuppressUntil {
+            if calls.isEmpty {
+                // The router agrees the call is gone; suppression is done.
+                hangupSuppressUntil = .distantPast
+            } else {
+                // A stale snapshot in flight (or a line still `releasing`)
+                // must not reopen the just-hung-up call UI.
+                calls = []
+            }
+        }
         // Pick the most relevant call.
         let sorted = calls.sorted { $0.index < $1.index }
         let activeCall = sorted.first { U60SnapshotMapper.makeCallPhase(from: $0.state) != .idle } ?? sorted.first
 
         let previousPhase = currentCallPhase
         if let activeCall {
-            let phase = U60SnapshotMapper.makeCallPhase(from: activeCall.state)
+            var phase = U60SnapshotMapper.makeCallPhase(from: activeCall.state)
+            if phase == .active {
+                answeredGraceUntil = .distantPast
+            } else if phase == .incoming, Date() < answeredGraceUntil {
+                // We answered locally; keep `.active` until the router's
+                // line state catches up from `incoming`/`waiting`.
+                phase = .active
+            }
             currentCallPhase = phase
             currentCallNumber = activeCall.number ?? currentCallNumber
             switch activeCall.direction.lowercased() {
@@ -401,21 +510,35 @@ final class U60ModemSession: CellularModemSessionProtocol {
                     self.currentAudioBaseURL = started.baseURL
                 }
             }
-            guard let descriptor,
-                  let key = descriptor.keyBytes,
-                  let host = U60TextCodec.extractHost(from: self.currentAudioBaseURL ?? baseURL) else { return }
-            let port = descriptor.port
-            self.audioTransport.start(host: host, port: port, key: key) { _ in }
-            self.publishCallSnapshot(self.makeCallSnapshot(audioActive: self.audioTransport.isRunning, moduleID: .u60Wireless))
+            guard let descriptor else { return }
+            self.startAudioTransport(descriptor: descriptor, baseURL: self.currentAudioBaseURL ?? baseURL)
         }
     }
 
-    private func stopAudio() {
+    /// Starts the UDP audio transport for `descriptor` against `baseURL` and
+    /// republishes the call snapshot once engine startup completes so
+    /// `audioActive` updates promptly without waiting for the next poll.
+    private func startAudioTransport(descriptor: U60AudioDescriptor, baseURL: URL) {
+        guard let key = descriptor.keyBytes,
+              let host = U60TextCodec.extractHost(from: baseURL) else { return }
+        audioTransport.start(host: host, port: descriptor.port, key: key) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.started else { return }
+                self.publishCallSnapshot(
+                    self.makeCallSnapshot(audioActive: self.audioTransport.isRunning, moduleID: .u60Wireless)
+                )
+            }
+        }
+    }
+
+    private func stopAudio(sendRemoteStop: Bool = true) {
         audioTransport.stop { }
         audioDescriptor = nil
         currentAudioBaseURL = nil
         publishCallSnapshot(makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
-        Task { @MainActor [weak self] in await self?.stopAudioBridgeQuietly() }
+        if sendRemoteStop {
+            Task { @MainActor [weak self] in await self?.stopAudioBridgeQuietly() }
+        }
     }
 
     private func stopAudioBridgeQuietly() async {
@@ -467,7 +590,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable")) }
                 return
             }
-            self.rebuildClient()
+            _ = self.ensureClient()
             await self.pollOnce(forceSMS: true)
             DispatchQueue.main.async { completion(.success(nil)) }
         }
@@ -485,8 +608,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 }
                 return
             }
-            self.rebuildClient()
-            guard let client = self.client else {
+            guard let client = self.ensureClient() else {
                 DispatchQueue.main.async {
                     completion(ATConsoleExecutionResult(
                         command: rawCommand, output: "", error: "U60 not connected",
@@ -524,8 +646,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
             }
             let number = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
             self.lastCallActivityAt = Date()
-            self.rebuildClient()
-            guard let client = self.client else {
+            guard let client = self.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
             do {
@@ -537,10 +658,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 self.currentCallNumber = number
                 self.currentCallStartedAt = self.currentCallStartedAt ?? Date()
                 self.lastCallActivityAt = Date()
-                if let key = result.descriptor.keyBytes,
-                   let host = U60TextCodec.extractHost(from: result.baseURL) {
-                    self.audioTransport.start(host: host, port: result.descriptor.port, key: key) { _ in }
-                }
+                self.startAudioTransport(descriptor: result.descriptor, baseURL: result.baseURL)
+                self.wakePollLoop()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
@@ -555,8 +674,27 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 return
             }
             self.lastCallActivityAt = Date()
-            self.rebuildClient()
-            guard let client = self.client else {
+            // Flip locally to active immediately so the Answer button responds
+            // with zero network wait; revert or reconcile on failure.
+            let previousPhase = self.currentCallPhase
+            let previousDirection = self.currentCallDirection
+            let previousStartedAt = self.currentCallStartedAt
+            self.currentCallPhase = .active
+            self.currentCallDirection = .incoming
+            self.currentCallStartedAt = self.currentCallStartedAt ?? Date()
+            self.answeredGraceUntil = Date().addingTimeInterval(2.0)
+            self.publishCallSnapshot(
+                self.makeCallSnapshot(audioActive: self.audioTransport.isRunning, moduleID: .u60Wireless)
+            )
+            self.wakePollLoop()
+            guard let client = self.ensureClient() else {
+                self.answeredGraceUntil = .distantPast
+                self.currentCallPhase = previousPhase
+                self.currentCallDirection = previousDirection
+                self.currentCallStartedAt = previousStartedAt
+                self.publishCallSnapshot(
+                    self.makeCallSnapshot(audioActive: self.audioTransport.isRunning, moduleID: .u60Wireless)
+                )
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
             do {
@@ -564,15 +702,13 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 self.audioDescriptor = result.descriptor
                 self.currentAudioBaseURL = result.baseURL
                 self.lastBaseURL = result.baseURL
-                self.currentCallDirection = .incoming
-                self.currentCallStartedAt = self.currentCallStartedAt ?? Date()
                 self.lastCallActivityAt = Date()
-                if let key = result.descriptor.keyBytes,
-                   let host = U60TextCodec.extractHost(from: result.baseURL) {
-                    self.audioTransport.start(host: host, port: result.descriptor.port, key: key) { _ in }
-                }
+                self.startAudioTransport(descriptor: result.descriptor, baseURL: result.baseURL)
+                self.wakePollLoop()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
+                self.answeredGraceUntil = .distantPast
+                self.wakePollLoop()
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
@@ -584,13 +720,30 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable")) }
                 return
             }
+            // Tear the call down locally first so the UI reacts instantly;
+            // the remote `hangup` call and the audio-bridge stop follow.
             self.lastCallActivityAt = Date()
-            self.rebuildClient()
+            self.hangupSuppressUntil = Date().addingTimeInterval(3.0)
+            self.answeredGraceUntil = .distantPast
+            self.currentCallPhase = .idle
+            self.currentCallNumber = nil
+            self.currentCallDirection = nil
+            self.currentCallStartedAt = nil
+            self.stopAudio(sendRemoteStop: false)
+            self.wakePollLoop()
+            guard let client = self.ensureClient() else {
+                await self.stopAudioBridgeQuietly()
+                DispatchQueue.main.async { completion(.failure("U60 not connected")) }
+                return
+            }
             do {
-                try await self.client?.hangup()
-                self.stopAudio()
+                try await client.hangup()
+                await self.stopAudioBridgeQuietly()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
+                // Even on a transient error the local UDP transport is
+                // already stopped; the next poll restores the true state.
+                await self.stopAudioBridgeQuietly()
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
@@ -614,8 +767,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable")) }
                 return
             }
-            self.rebuildClient()
-            guard let client = self.client else {
+            guard let client = self.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
             do {
@@ -633,12 +785,20 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable", isDeliveryUncertain: false)) }
                 return
             }
-            self.rebuildClient()
-            guard let client = self.client else {
+            guard let client = self.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected", isDeliveryUncertain: false)) }; return
             }
             do {
                 try await client.sendSMS(number: destination, message: body)
+                // Wake the poll loop and force an SMS sync shortly after so
+                // fast carrier replies (e.g. 10001 balance SMS) appear in
+                // about 1.5s instead of the next idle poll.
+                self.wakePollLoop()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard let self, self.started else { return }
+                    await self.pollOnce(forceSMS: true)
+                }
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription, isDeliveryUncertain: false)) }
@@ -655,8 +815,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable")) }
                 return
             }
-            self.rebuildClient()
-            guard let client = self.client else {
+            guard let client = self.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
             guard !ids.isEmpty else {
@@ -680,17 +839,16 @@ final class U60ModemSession: CellularModemSessionProtocol {
             if let id = U60ModemSession.u60ID(fromMessage: message) { ids.insert(id) }
         }
         guard !ids.isEmpty else { return }
-        rebuildClient()
+        guard let client = ensureClient() else { return }
         let sorted = ids.sorted()
-        Task { @MainActor [weak self] in
-            try? await self?.client?.markSMSRead(ids: sorted)
+        Task { @MainActor in
+            try? await client.markSMSRead(ids: sorted)
         }
     }
 
     func setNetworkMode(_ netSelect: String, completion: @escaping (ModemActionResult) -> Void) {
-        rebuildClient()
         Task { @MainActor [weak self] in
-            guard let client = self?.client else {
+            guard let client = self?.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
             do {
@@ -703,9 +861,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
     }
 
     func testConnection(completion: @escaping (Result<U60CellHubPayload, Error>) -> Void) {
-        rebuildClient()
         Task { @MainActor [weak self] in
-            guard let client = self?.client else {
+            guard let client = self?.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure(U60APIError.noCandidates)) }; return
             }
             do {

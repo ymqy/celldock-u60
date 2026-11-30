@@ -146,10 +146,53 @@ struct U60SIMInfo: Decodable, Equatable {
     var mcc: String?
     var mnc: String?
     var imei: String?
+    var smsc: String?
 
     private enum CodingKeys: String, CodingKey {
-        case ready, states, slot, iccid, imsi, msisdn, `operator`, spn, spn_decoded, mcc, mnc, imei
+        case ready, states, slot, iccid, imsi, msisdn, `operator`, spn, spn_decoded, mcc, mnc, imei, smsc
     }
+
+    // Explicit init with a defaulted `smsc` so existing memberwise callers
+    // (and the self tests) keep compiling without touching every call site.
+    init(
+        ready: Bool? = nil,
+        states: String? = nil,
+        slot: String? = nil,
+        iccid: String? = nil,
+        imsi: String? = nil,
+        msisdn: String? = nil,
+        operator: String? = nil,
+        spn: String? = nil,
+        spn_decoded: String? = nil,
+        mcc: String? = nil,
+        mnc: String? = nil,
+        imei: String? = nil,
+        smsc: String? = nil
+    ) {
+        self.ready = ready
+        self.states = states
+        self.slot = slot
+        self.iccid = iccid
+        self.imsi = imsi
+        self.msisdn = msisdn
+        self.`operator` = `operator`
+        self.spn = spn
+        self.spn_decoded = spn_decoded
+        self.mcc = mcc
+        self.mnc = mnc
+        self.imei = imei
+        self.smsc = smsc
+    }
+}
+
+struct U60DeviceInfo: Decodable, Equatable {
+    var manufacturer: String?
+    var model_name: String?
+    var device_name: String?
+    var hardware_version: String?
+    var firmware_version: String?
+    var integrate_version: String?
+    var build_date: String?
 }
 
 struct U60IMSInfo: Decodable, Equatable {
@@ -303,9 +346,10 @@ struct U60CellHubPayload: Decodable, Equatable {
     var calls: [U60VoiceCallItem]?
     var call_seq: UInt64?
     var audio: U60AudioStatus?
+    var device: U60DeviceInfo? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case sim, radio, ims, calls, call_seq, audio
+        case sim, radio, ims, calls, call_seq, audio, device
     }
 
     init(
@@ -314,7 +358,8 @@ struct U60CellHubPayload: Decodable, Equatable {
         ims: U60IMSInfo? = nil,
         calls: [U60VoiceCallItem]? = nil,
         call_seq: UInt64? = nil,
-        audio: U60AudioStatus? = nil
+        audio: U60AudioStatus? = nil,
+        device: U60DeviceInfo? = nil
     ) {
         self.sim = sim
         self.radio = radio
@@ -322,6 +367,7 @@ struct U60CellHubPayload: Decodable, Equatable {
         self.calls = calls
         self.call_seq = call_seq
         self.audio = audio
+        self.device = device
     }
 }
 
@@ -415,6 +461,13 @@ enum U60TextCodec {
             index += 4
         }
 
+        // Some ZTE firmware pads UCS-2 payloads with NUL code units; trim
+        // them so the text decodes cleanly instead of tripping the control
+        // check below.
+        while units.last == 0 {
+            units.removeLast()
+        }
+
         // Decode UTF-16BE with strict validation; reject unpaired surrogates.
         var result = String.UnicodeScalarView()
         var i = 0
@@ -438,7 +491,13 @@ enum U60TextCodec {
             }
         }
 
-        let decoded = String(result)
+        var decoded = String(result)
+        // Carrier replies (e.g. 10001 balance SMS) embed CRLF/LF inside the
+        // UCS-2 payload; normalize to plain "\n" so multi-line messages
+        // decode instead of being rejected as control-containing.
+        decoded = decoded
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         guard !decoded.isEmpty else { return raw }
         // Reject control-only / control-containing output; require at least one
         // non-control, non-whitespace scalar. Valid Unicode scalars only.
@@ -453,6 +512,8 @@ enum U60TextCodec {
 
     private static func isControlScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
+        // Tab / LF / CR are legitimate message separators in SMS text.
+        if v == 0x09 || v == 0x0A || v == 0x0D { return false }
         if v < 0x20 { return true }
         if v == 0x7F { return true }
         if v >= 0x80 && v <= 0x9F { return true }
@@ -515,8 +576,18 @@ enum U60TextCodec {
         // parts[1] must be 1...12 etc.; reject ISO-like "2026,11,30,..." by year length.
         if parts[0].count > 2 { return nil }
         var tzMinutes = 0
+        var timeZone = TimeZone(identifier: "UTC")!
         if parts.count >= 7 {
-            tzMinutes = parseTZMinutes(parts[6])
+            // `zte_libwms_send_sms` stores outgoing messages with a bare "0"
+            // timezone token while the clock components are local wall-clock
+            // time (the router's RIL reports local time even under TZ=UTC).
+            // Signed forms like "+0", "+32" or "-32" stay UTC-relative.
+            let rawTZ = parts[6].trimmingCharacters(in: .whitespaces)
+            if rawTZ == "0" {
+                timeZone = TimeZone.current
+            } else {
+                tzMinutes = parseTZMinutes(rawTZ)
+            }
         } else {
             // timezone could be glued to seconds e.g. "12+32"
             if let glued = extractGluedTZ(parts[5]) { tzMinutes = glued.tz; }
@@ -524,7 +595,10 @@ enum U60TextCodec {
         // Re-extract seconds cleanly if glued.
         var secValue = sec
         if let glued = extractGluedTZ(parts[5]) { secValue = glued.seconds }
-        return makeZTEDate(year: 2000 + yy, month: mo, day: d, hour: h, minute: mi, second: secValue, tzMinutes: tzMinutes)
+        return makeZTEDate(
+            year: 2000 + yy, month: mo, day: d, hour: h, minute: mi, second: secValue,
+            timeZone: timeZone, tzMinutes: tzMinutes
+        )
     }
 
     private static func parseZTESlash(_ s: String) -> Date? {
@@ -584,14 +658,15 @@ enum U60TextCodec {
     }
 
     private static func makeZTEDate(
-        year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, tzMinutes: Int
+        year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int,
+        timeZone: TimeZone = TimeZone(identifier: "UTC")!, tzMinutes: Int
     ) -> Date? {
         guard (1...12).contains(month), (1...31).contains(day),
               (0...23).contains(hour), (0...59).contains(minute), (0...61).contains(second) else {
             return nil
         }
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
+        calendar.timeZone = timeZone
         var components = DateComponents()
         components.year = year
         components.month = month
@@ -599,9 +674,11 @@ enum U60TextCodec {
         components.hour = hour
         components.minute = minute
         components.second = min(59, second)
-        guard let utcBase = calendar.date(from: components) else { return nil }
-        // Local time = UTC + tz; UTC = local - tz.
-        return utcBase.addingTimeInterval(TimeInterval(-tzMinutes * 60))
+        guard let zoneBase = calendar.date(from: components) else { return nil }
+        // Local time = zone time + tz; absolute time = zone time - tz. With
+        // `timeZone` set to the wall-clock zone itself `tzMinutes` is 0 and
+        // the components are read directly in that zone.
+        return zoneBase.addingTimeInterval(TimeInterval(-tzMinutes * 60))
     }
 
     private static func parseISO8601(_ s: String) -> Date? {
@@ -685,6 +762,7 @@ actor U60APIClient {
     private let passwordProvider: @Sendable () -> String
 
     private var activeBaseURL: URL?
+    private var activeBaseSelectedAt: Date?
     private var token: String?
 
     init(
@@ -714,9 +792,12 @@ actor U60APIClient {
     private nonisolated static func makeSession(configuration: URLSessionConfiguration?) -> URLSession {
         let configuration = configuration ?? {
             let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 4.0
-            configuration.timeoutIntervalForResource = 4.0
+            configuration.timeoutIntervalForRequest = 3.0
+            configuration.timeoutIntervalForResource = 15.0
             configuration.waitsForConnectivity = false
+            // LAN router endpoints ([fd00:60::1] / 192.168.0.1) must bypass any
+            // macOS system HTTP/SOCKS proxy so local requests never fail 403/502.
+            configuration.connectionProxyDictionary = [:]
             return configuration
         }()
         return URLSession(configuration: configuration)
@@ -734,7 +815,8 @@ actor U60APIClient {
     func dial(number: String) async throws -> (descriptor: U60AudioDescriptor, baseURL: URL) {
         let body = try jsonBody(["number": number])
         let (descriptor, base): (U60AudioDescriptor, URL) = try await requestWithBase(
-            method: "POST", path: "/api/voice/dial", body: body, authenticated: true, as: U60AudioDescriptor.self
+            method: "POST", path: "/api/voice/dial", body: body, authenticated: true,
+            as: U60AudioDescriptor.self, timeout: 4.0
         )
         return (descriptor, base)
     }
@@ -776,12 +858,16 @@ actor U60APIClient {
 
     func sendSMS(number: String, message: String) async throws {
         let body = try jsonBody(["number": number, "message": message])
-        try await requestVoid(method: "POST", path: "/api/sms/send", body: body, authenticated: true)
+        try await requestVoid(
+            method: "POST", path: "/api/sms/send", body: body, authenticated: true, timeout: 12.0
+        )
     }
 
     func deleteSMS(ids: [String]) async throws {
         let body = try jsonBody(["ids": ids])
-        try await requestVoid(method: "POST", path: "/api/sms/delete", body: body, authenticated: true)
+        try await requestVoid(
+            method: "POST", path: "/api/sms/delete", body: body, authenticated: true, timeout: 12.0
+        )
     }
 
     func markSMSRead(ids: [String]) async throws {
@@ -798,14 +884,16 @@ actor U60APIClient {
         let body = try jsonBody(["command": command, "timeout": timeout])
         do {
             let (envelope, _): (U60Envelope<String>, URL) = try await requestEnvelope(
-                method: "POST", path: "/api/at/send", body: body, authenticated: true, as: String.self
+                method: "POST", path: "/api/at/send", body: body, authenticated: true,
+                as: String.self, timeout: 12.0
             )
             if let data = envelope.data { return data }
         } catch {
             // fall through to object form
         }
         let (envelope, _): (U60Envelope<U60ATResponse>, URL) = try await requestEnvelope(
-            method: "POST", path: "/api/at/send", body: body, authenticated: true, as: U60ATResponse.self
+            method: "POST", path: "/api/at/send", body: body, authenticated: true,
+            as: U60ATResponse.self, timeout: 12.0
         )
         let payload = envelope.data
         return payload?.output ?? payload?.result ?? payload?.response ?? payload?.text ?? ""
@@ -817,33 +905,46 @@ actor U60APIClient {
         var list = candidatesProvider()
         var seen = Set<URL>()
         list = list.filter { seen.insert($0).inserted }
-        if let active = activeBaseURL, let index = list.firstIndex(of: active) {
-            list.remove(at: index)
-            list.insert(active, at: 0)
+        if let active = activeBaseURL, let index = list.firstIndex(of: active), index != 0 {
+            // Keep a fallback endpoint (e.g. `192.168.0.1:9090`) promoted only
+            // while it was chosen recently; after 20s the primary candidate
+            // (e.g. `[fd00:60::1]:9090`) gets probed first again.
+            let recentlySelected = activeBaseSelectedAt.map {
+                Date().timeIntervalSince($0) < 20.0
+            } ?? false
+            if recentlySelected {
+                list.remove(at: index)
+                list.insert(active, at: 0)
+            }
         }
         return list
     }
 
     private func requestWithBase<T: Decodable & Equatable>(
-        method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type
+        method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type,
+        timeout: TimeInterval = 3.0
     ) async throws -> (T, URL) {
         let (envelope, base): (U60Envelope<T>, URL) = try await requestEnvelope(
-            method: method, path: path, body: body, authenticated: authenticated, as: type
+            method: method, path: path, body: body, authenticated: authenticated, as: type,
+            timeout: timeout
         )
         guard let data = envelope.data else { throw U60APIError.envelope(error: envelope.error ?? "missing data") }
         return (data, base)
     }
 
     private func requestVoid(
-        method: String, path: String, body: Data?, authenticated: Bool
+        method: String, path: String, body: Data?, authenticated: Bool,
+        timeout: TimeInterval = 3.0
     ) async throws {
         let _: (U60Envelope<EmptyResponse>, URL) = try await requestEnvelope(
-            method: method, path: path, body: body, authenticated: authenticated, as: EmptyResponse.self
+            method: method, path: path, body: body, authenticated: authenticated, as: EmptyResponse.self,
+            timeout: timeout
         )
     }
 
     private func requestEnvelope<T: Decodable & Equatable>(
-        method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type
+        method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type,
+        timeout: TimeInterval = 3.0
     ) async throws -> (U60Envelope<T>, URL) {
         let candidates = orderedCandidates()
         guard !candidates.isEmpty else { throw U60APIError.noCandidates }
@@ -851,13 +952,20 @@ actor U60APIClient {
         for base in candidates {
             do {
                 let envelope = try await requestOnce(
-                    base: base, method: method, path: path, body: body, authenticated: authenticated, as: type, retryAuth: true
+                    base: base, method: method, path: path, body: body, authenticated: authenticated,
+                    as: type, retryAuth: true, timeout: timeout
                 )
+                if activeBaseURL != base || base == candidates.first {
+                    activeBaseSelectedAt = Date()
+                }
                 activeBaseURL = base
                 return (envelope, base)
             } catch {
                 lastError = error
-                if activeBaseURL == base { activeBaseURL = nil }
+                if activeBaseURL == base {
+                    activeBaseURL = nil
+                    activeBaseSelectedAt = nil
+                }
                 token = nil
             }
         }
@@ -865,7 +973,8 @@ actor U60APIClient {
     }
 
     private func requestOnce<T: Decodable & Equatable>(
-        base: URL, method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type, retryAuth: Bool
+        base: URL, method: String, path: String, body: Data?, authenticated: Bool, as type: T.Type,
+        retryAuth: Bool, timeout: TimeInterval = 3.0
     ) async throws -> U60Envelope<T> {
         if authenticated, token == nil {
             try await login(base: base)
@@ -878,7 +987,7 @@ actor U60APIClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 4.0
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         request.httpBody = body
@@ -899,7 +1008,8 @@ actor U60APIClient {
             token = nil
             try await login(base: base)
             return try await requestOnce(
-                base: base, method: method, path: path, body: body, authenticated: authenticated, as: type, retryAuth: false
+                base: base, method: method, path: path, body: body, authenticated: authenticated,
+                as: type, retryAuth: false, timeout: timeout
             )
         }
         guard (200...299).contains(status) else {
@@ -927,7 +1037,7 @@ actor U60APIClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 4.0
+        request.timeoutInterval = 3.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try jsonBody(["password": passwordProvider()])

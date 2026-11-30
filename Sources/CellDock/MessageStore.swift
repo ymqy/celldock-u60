@@ -43,6 +43,72 @@ final class MessageStore: ObservableObject {
         return result.newlyDiscovered
     }
 
+    /// Folds router-echoed copies of locally sent U60 messages into the local
+    /// `outgoing-` entries so one send shows as one bubble. The router stores
+    /// every sent SMS (`tag` 2/3) and returns it on the next poll; without
+    /// this reconciliation the conversation shows the send twice.
+    ///
+    /// Returns `incoming` with the duplicate router copies removed; their
+    /// modem references are merged onto the matching local entry so deleting
+    /// the local bubble still cleans up the router copy.
+    func reconcileU60OutgoingDuplicates(incoming: [SMSMessage]) -> [SMSMessage] {
+        func sameSend(_ lhs: SMSMessage, _ rhs: SMSMessage) -> Bool {
+            PhoneNumberNormalizer.conversationID(for: lhs.peerAddress)
+                == PhoneNumberNormalizer.conversationID(for: rhs.peerAddress)
+                && lhs.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == rhs.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                && abs(lhs.timestamp.timeIntervalSince(rhs.timestamp)) <= 24 * 3600
+        }
+        func localOutgoingIndex(matching message: SMSMessage) -> Int? {
+            messages.firstIndex { local in
+                local.moduleID == .u60Wireless && local.isOutgoing
+                    && local.id.hasPrefix("outgoing-") && sameSend(local, message)
+            }
+        }
+        func isLocalOutgoing(_ message: SMSMessage) -> Bool {
+            message.moduleID == .u60Wireless && message.isOutgoing
+                && message.id.hasPrefix("outgoing-")
+        }
+
+        // Already-stored router echoes: merge references into the local send
+        // and drop the echo.
+        let echoIndices = messages.indices.filter { index in
+            let message = messages[index]
+            guard message.moduleID == .u60Wireless, message.isOutgoing,
+                  !message.id.hasPrefix("outgoing-") else { return false }
+            return messages.contains { isLocalOutgoing($0) && sameSend($0, message) }
+        }
+        if !echoIndices.isEmpty {
+            for index in echoIndices.reversed() {
+                let echo = messages[index]
+                if let localIndex = localOutgoingIndex(matching: echo) {
+                    var local = messages[localIndex]
+                    local.replaceModemReferences(
+                        with: local.effectiveModemReferences + echo.effectiveModemReferences
+                    )
+                    messages[localIndex] = local
+                }
+                messages.remove(at: index)
+            }
+            save()
+        }
+
+        // Fresh router copies of the same sends: merge and drop from the
+        // incoming batch so the merger never re-adds them.
+        return incoming.filter { message in
+            guard message.moduleID == .u60Wireless, message.isOutgoing,
+                  !message.id.hasPrefix("outgoing-") else { return true }
+            guard let localIndex = localOutgoingIndex(matching: message) else { return true }
+            var local = messages[localIndex]
+            local.replaceModemReferences(
+                with: local.effectiveModemReferences + message.effectiveModemReferences
+            )
+            messages[localIndex] = local
+            save()
+            return false
+        }
+    }
+
     func markRead(id: SMSMessage.ID, at date: Date = Date()) {
         markRead(ids: [id], at: date)
     }

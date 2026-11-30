@@ -610,6 +610,13 @@ struct SIMManagementView: View {
         selectedModule?.modem ?? appState.modem
     }
 
+    /// The wireless ZTE U60 Pro gateway is not a USB module: its toggles do
+    /// not reboot anything and its "network interface" is the LAN/Wi-Fi the
+    /// Mac already uses, so the USB-specific wording must not be shown.
+    private var isU60WirelessModule: Bool {
+        selectedModule?.id == .u60Wireless || selectedModem.usbIdentity == U60SnapshotMapper.usbIdentity
+    }
+
     private var selectedNetwork: CellularNetworkStatus {
         selectedModuleID.map(appState.networkStatus(for:)) ?? appState.network
     }
@@ -1118,16 +1125,18 @@ struct SIMManagementView: View {
             }
             .padding(.vertical, 12)
 
-            Label(
-                L10n.tr("更改接收来电设置后将重启%@。", selectedModule?.displayName ?? L10n.tr("当前模组")),
-                systemImage: "info.circle"
-            )
-            .font(.appCaption)
-            .foregroundStyle(.blue)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            if !isU60WirelessModule {
+                Label(
+                    L10n.tr("更改接收来电设置后将重启%@。", selectedModule?.displayName ?? L10n.tr("当前模组")),
+                    systemImage: "info.circle"
+                )
+                .font(.appCaption)
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .adaptiveGlassCard()
@@ -1195,7 +1204,9 @@ struct SIMManagementView: View {
                 overviewDeviceMetric(
                     icon: "globe",
                     title: "联网模式",
-                    value: selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置")
+                    value: isU60WirelessModule
+                        ? L10n.tr("局域网无线直连")
+                        : (selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置"))
                 )
                 Divider().frame(height: 42)
                 overviewDeviceMetric(
@@ -1289,16 +1300,18 @@ struct SIMManagementView: View {
                 voiceCallsRow
             }
 
-            Label(
-                L10n.tr("更改接收来电设置后将重启%@。", selectedModule?.displayName ?? L10n.tr("当前模组")),
-                systemImage: "info.circle"
-            )
-            .font(.appCaption)
-            .foregroundStyle(.blue)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            if !isU60WirelessModule {
+                Label(
+                    L10n.tr("更改接收来电设置后将重启%@。", selectedModule?.displayName ?? L10n.tr("当前模组")),
+                    systemImage: "info.circle"
+                )
+                .font(.appCaption)
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            }
         }
         .adaptiveGlassCard()
     }
@@ -1553,7 +1566,12 @@ struct SIMManagementView: View {
     private var incomingCallsBinding: Binding<Bool> {
         Binding(
             get: {
-                pendingIncomingCallsEnabled ??
+                if isU60WirelessModule {
+                    // The U60 has no forced IMS switch: reflect the effective
+                    // state (IMS=1 registered) so the toggle is truthful.
+                    return selectedModem.incomingCallsEffective
+                }
+                return pendingIncomingCallsEnabled ??
                     selectedModem.incomingCallsForcedOn ?? false
             },
             set: { pendingIncomingCallsEnabled = $0 }
@@ -1561,7 +1579,8 @@ struct SIMManagementView: View {
     }
 
     private var canChangeIncomingCalls: Bool {
-        selectedModem.isConnected &&
+        !isU60WirelessModule &&
+            selectedModem.isConnected &&
             selectedModem.imsMode != nil &&
             !appState.moduleHasCall(selectedModuleID) &&
             !selectedEUICC.isBusy &&
@@ -1867,7 +1886,9 @@ struct SIMManagementView: View {
     }
 
     private var smsServiceCenterRecommendation: SMSServiceCenterAdvisor.Recommendation? {
-        SMSServiceCenterAdvisor.recommendation(
+        // The U60 reports its SMSC read-only; there is nothing to advise on.
+        guard !isU60WirelessModule else { return nil }
+        return SMSServiceCenterAdvisor.recommendation(
             imsi: selectedModem.simIMSI,
             serviceCenter: selectedModem.smsServiceCenter
         )
@@ -1921,12 +1942,17 @@ struct SIMManagementView: View {
             Divider()
             informationRow(
                 title: "联网模式",
-                value: selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置")
+                value: isU60WirelessModule
+                    ? L10n.tr("局域网无线直连")
+                    : (selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置"))
             )
             Divider()
             informationRow(
                 title: "网络接口",
-                value: selectedNetwork.bsdName ?? L10n.tr("尚未创建")
+                value: selectedNetwork.bsdName
+                    ?? (isU60WirelessModule
+                        ? L10n.tr("LAN / Wi-Fi（不改本机路由）")
+                        : L10n.tr("尚未创建"))
             )
             Divider()
             informationRow(title: "AT 接口", value: selectedModem.endpointDescription ?? L10n.tr("尚未读取"))
@@ -2266,6 +2292,9 @@ struct SIMManagementView: View {
     }
 
     private var hardwareFamilyText: String {
+        if isU60WirelessModule {
+            return L10n.tr("ZTE 5G 无线网关")
+        }
         switch selectedModem.hardwareFamily {
         case .quectelNativeVoice: return L10n.tr("Quectel 原生语音模块")
         case .baiwangInjectedVoice: return L10n.tr("Baiwang 动态语音模块")
@@ -2302,6 +2331,7 @@ struct SIMManagementView: View {
         switch backend {
         case .nativeQPCMV: return L10n.tr("原生 QPCMV")
         case .injectedQDC507: return L10n.tr("QDC507 动态注入")
+        case .u60UDPBridge: return L10n.tr("U60A UDP 语音桥 (G.711 µ-law)")
         }
     }
 

@@ -147,6 +147,32 @@ do {
     checkEqual(U60TextCodec.decodeHexUCS2IfNeeded(""), "", "empty untouched")
     checkEqual(U60TextCodec.decodeHexUCS2IfNeeded("not hex!"), "not hex!", "non-hex untouched")
 
+    // Multi-line UCS-2 (carrier 10001 balance replies): LF / CRLF / trailing
+    // NUL / tab must decode into clean multi-line text, not raw hex.
+    checkEqual(
+        U60TextCodec.decodeHexUCS2IfNeeded("5C0A656C000A4F59989D"), "尊敬\n余额",
+        "multi-line UCS-2 LF preserved"
+    )
+    checkEqual(
+        U60TextCodec.decodeHexUCS2IfNeeded("5C0A656C000D000A4F59989D"), "尊敬\n余额",
+        "multi-line UCS-2 CRLF normalized to LF"
+    )
+    checkEqual(
+        U60TextCodec.decodeHexUCS2IfNeeded("5C0A656C000D4F59989D"), "尊敬\n余额",
+        "multi-line UCS-2 lone CR normalized to LF"
+    )
+    checkEqual(
+        U60TextCodec.decodeHexUCS2IfNeeded("5C0A656C000A4F59989D0000"), "尊敬\n余额",
+        "trailing NUL code units trimmed"
+    )
+    checkEqual(
+        U60TextCodec.decodeHexUCS2IfNeeded("5C0A656C00000000"), "尊敬",
+        "all trailing NULs trimmed"
+    )
+    checkEqual(U60TextCodec.decodeHexUCS2IfNeeded("0048006900090021"), "Hi\t!", "tab kept in UCS-2 text")
+    // Control-only payloads still fall back to raw hex.
+    checkEqual(U60TextCodec.decodeHexUCS2IfNeeded("000A000A000A"), "000A000A000A", "newline-only -> raw hex")
+
     // extractHost
     let v6 = URL(string: "http://[fd00:60::1]:9090")!
     checkEqual(U60TextCodec.extractHost(from: v6), "fd00:60::1", "IPv6 bracket strip")
@@ -189,6 +215,38 @@ do {
         check(c == (2026, 12, 1, 2, 5, 12), "ZTE negative TZ \(c)")
     } else {
         check(false, "ZTE negative TZ parsed")
+    }
+
+    // Bare "0" timezone (zte_libwms_send_sms outgoing form): the clock
+    // components are local wall-clock time, not UTC.
+    if let d = U60TextCodec.parseZTEDate("26,12,01,06,36,31,0") {
+        var localCalendar = Calendar(identifier: .gregorian)
+        localCalendar.timeZone = TimeZone.current
+        let c = localCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: d)
+        check(
+            (c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+                == (2026, 12, 1, 6, 36, 31),
+            "ZTE bare-0 TZ -> TimeZone.current wall clock"
+        )
+    } else {
+        check(false, "ZTE bare-0 TZ parsed")
+    }
+
+    // Signed "+0" is still UTC-relative, distinct from the bare "0" form.
+    if let d = U60TextCodec.parseZTEDate("26,12,01,06,36,31,+0") {
+        let c = utcComponents(d)
+        check(c == (2026, 12, 1, 6, 36, 31), "ZTE +0 -> UTC \(c)")
+    } else {
+        check(false, "ZTE +0 parsed")
+    }
+
+    // "+32" keeps parsing against UTC + offset.
+    if let d = U60TextCodec.parseZTEDate("26,12,01,06,36,31,+32") {
+        let c = utcComponents(d)
+        // +32 quarters = +8h; UTC = wall clock - 8h = 22:36:31 the day before.
+        check(c == (2026, 11, 30, 22, 36, 31), "ZTE +32 -> UTC+offset \(c)")
+    } else {
+        check(false, "ZTE +32 parsed")
     }
 
     // ISO8601
@@ -278,7 +336,7 @@ do {
     checkEqual(snapshot.usbVendorName, "ZTE", "usbVendorName ZTE")
     checkEqual(snapshot.usbProductName, config.displayName, "usbProductName")
     checkEqual(snapshot.hardwareFamily, .unknown, "hardwareFamily unknown")
-    checkEqual(snapshot.voiceCapability, .unknown, "voiceCapability unknown")
+    checkEqual(snapshot.voiceCapability, .supported(backend: .u60UDPBridge, verified: true), "voiceCapability u60 UDP bridge")
     checkEqual(snapshot.usbNetMode, nil, "usbNetMode nil")
     checkEqual(snapshot.simState, .ready, "sim ready")
     checkEqual(snapshot.operatorName, "中国电信", "operator 46011 -> 中国电信")
@@ -338,13 +396,90 @@ do {
     checkEqual(sms[0].modemStorage, "ME", "modemStorage ME")
     checkEqual(sms[0].modemIndices, [42], "modemIndices")
     checkEqual(sms[0].direction, .incoming, "tag 0 incoming")
-    check(!sms[0].isRead, "tag 0 unread")
+    check(sms[0].isRead, "tag 0 read (incoming read)")
     checkEqual(sms[1].direction, .outgoing, "tag 3 outgoing")
     check(sms[1].isRead, "tag 3 read")
     let ref = sms[0].modemReferences?.first
     check(ref != nil, "modemReferences present")
     checkEqual(ref?.rawPDU, "U60:42", "rawPDU U60:id")
     checkEqual(ref?.storage, "ME", "reference storage ME")
+
+    // ZTE tag semantics: "0" incoming read, "1" incoming unread,
+    // "2"/"3" outgoing (both read).
+    let tagged = U60SnapshotMapper.mapSMSList([
+        U60SMSItem(id: "51", number: "10001", content: "a", date: "26,11,30,18,05,12,+32", tag: "1", mem_store: "ME"),
+        U60SMSItem(id: "52", number: "10001", content: "b", date: "26,11,30,18,05,12,+32", tag: "0", mem_store: "ME"),
+        U60SMSItem(id: "53", number: "10001", content: "c", date: "26,11,30,18,05,12,+32", tag: "2", mem_store: "ME"),
+        U60SMSItem(id: "54", number: "10001", content: "d", date: "26,11,30,18,05,12,+32", tag: "3", mem_store: "ME")
+    ])
+    checkEqual(tagged.count, 4, "tagged sms count")
+    checkEqual(tagged[0].direction, .incoming, "tag 1 incoming")
+    check(!tagged[0].isRead, "tag 1 unread incoming")
+    checkEqual(tagged[1].direction, .incoming, "tag 0 incoming")
+    check(tagged[1].isRead, "tag 0 read incoming")
+    checkEqual(tagged[2].direction, .outgoing, "tag 2 outgoing")
+    check(tagged[2].isRead, "tag 2 read outgoing")
+    checkEqual(tagged[3].direction, .outgoing, "tag 3 outgoing")
+    check(tagged[3].isRead, "tag 3 read outgoing")
+
+    // Device-info enrichment: firmware, SMSC, voice capability, product name.
+    let enrichedPayload = U60CellHubPayload(
+        sim: U60SIMInfo(
+            ready: true, states: nil, slot: nil, iccid: nil, imsi: nil, msisdn: nil,
+            operator: nil, spn: nil, spn_decoded: nil, mcc: nil, mnc: nil, imei: nil,
+            smsc: "+8613800100500"
+        ),
+        radio: ["network_type": .string("NR")],
+        ims: U60IMSInfo(registered: true, service_enabled: true, checked_at: 1_764_521_112),
+        calls: nil, call_seq: nil, audio: nil,
+        device: U60DeviceInfo(
+            manufacturer: "ZTE", model_name: "U60 Pro", device_name: "U60 Pro",
+            hardware_version: "HW1", firmware_version: "V1.2.3",
+            integrate_version: "IG9.0", build_date: "2026-11-01"
+        )
+    )
+    let enriched = U60SnapshotMapper.makeModemSnapshot(from: enrichedPayload, baseURL: base, config: config)
+    checkEqual(enriched.firmwareVersion, "V1.2.3", "device.firmware_version -> firmwareVersion")
+    checkEqual(enriched.smsServiceCenter, "+8613800100500", "sim.smsc -> smsServiceCenter")
+    checkEqual(
+        enriched.voiceCapability, .supported(backend: .u60UDPBridge, verified: true),
+        "voiceCapability u60UDPBridge verified"
+    )
+    checkEqual(enriched.usbProductName, "\(config.displayName) (U60 Pro)", "usbProductName includes model_name")
+    checkEqual(enriched.imsMode, 1, "ims registered -> imsMode 1")
+    checkEqual(enriched.volteSessionAvailable, true, "ims registered -> volteSessionAvailable true")
+    checkEqual(enriched.imsBearerActive, true, "ims registered -> imsBearerActive true")
+    checkEqual(enriched.voiceRegistrationState, .registered, "ims registered -> voice reg registered")
+
+    // firmware_version missing -> integrate_version fallback.
+    let integrateOnly = U60CellHubPayload(
+        sim: nil, radio: nil,
+        ims: U60IMSInfo(registered: false, service_enabled: true, checked_at: 1_764_521_112),
+        calls: nil, call_seq: nil, audio: nil,
+        device: U60DeviceInfo(
+            manufacturer: nil, model_name: nil, device_name: nil, hardware_version: nil,
+            firmware_version: nil, integrate_version: "IG9.0", build_date: nil
+        )
+    )
+    let integrateSnapshot = U60SnapshotMapper.makeModemSnapshot(from: integrateOnly, baseURL: base, config: config)
+    checkEqual(integrateSnapshot.firmwareVersion, "IG9.0", "integrate_version fallback")
+    checkEqual(integrateSnapshot.usbProductName, config.displayName, "usbProductName without model")
+    // IMS checked but not registered: switches known and off.
+    checkEqual(integrateSnapshot.imsMode, 1, "service_enabled -> imsMode 1")
+    checkEqual(integrateSnapshot.volteSessionAvailable, false, "not registered -> volte false")
+    checkEqual(integrateSnapshot.imsBearerActive, false, "not registered -> bearer false")
+
+    // IMS never checked (checked_at nil / 0): IMS-derived fields stay nil.
+    let uncheckedPayload = U60CellHubPayload(
+        sim: nil, radio: ["network_type": .string("LTE")],
+        ims: U60IMSInfo(registered: false, service_enabled: nil, checked_at: 0),
+        calls: nil, call_seq: nil, audio: nil, device: nil
+    )
+    let unchecked = U60SnapshotMapper.makeModemSnapshot(from: uncheckedPayload, baseURL: base, config: config)
+    checkEqual(unchecked.imsMode, nil, "checked_at 0 -> imsMode nil")
+    checkEqual(unchecked.volteSessionAvailable, nil, "checked_at 0 -> volteSessionAvailable nil")
+    checkEqual(unchecked.imsBearerActive, nil, "checked_at 0 -> imsBearerActive nil")
+    checkEqual(unchecked.voiceRegistrationState, unchecked.registrationState, "checked_at 0 -> voice reg mirrors CS")
 
     // SMS id extraction
     checkEqual(U60ModemSession.u60ID(fromRawPDU: "U60:42"), "42", "extract U60: id")

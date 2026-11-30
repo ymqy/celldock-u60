@@ -1951,6 +1951,10 @@
 "修改" = "Change";
 
 /* U60 wireless (ZTE U60 Pro) */
+"ZTE 5G 无线网关" = "ZTE 5G Wireless Gateway";
+"U60A UDP 语音桥 (G.711 µ-law)" = "U60A UDP Voice Bridge (G.711 µ-law)";
+"局域网无线直连" = "LAN Wireless Direct";
+"LAN / Wi-Fi（不改本机路由）" = "LAN / Wi-Fi (Mac routing untouched)";
 "IMS 已关闭" = "IMS 已关闭";
 "IMS 已注册" = "IMS 已注册";
 "IMS 未注册" = "IMS 未注册";

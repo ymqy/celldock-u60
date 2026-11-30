@@ -1381,12 +1381,17 @@ final class AppState: ObservableObject {
         isInitialSync: Bool
     ) {
         let simSlot = simSlotForNewRecord(on: moduleID)
-        let taggedMessages = incoming.map { message in
+        var taggedMessages = incoming.map { message in
             var tagged = message
             tagged.assignModule(moduleID)
             // The merger keeps the slot of messages that were already known.
             tagged.simSlot = simSlot
             return tagged
+        }
+        if moduleID == .u60Wireless {
+            // Fold router-echoed copies of local sends into the `outgoing-`
+            // entries before merging so one send stays one bubble.
+            taggedMessages = messageStore.reconcileU60OutgoingDuplicates(incoming: taggedMessages)
         }
         let newMessages = messageStore.merge(taggedMessages)
         if autoDeleteReadVerificationMessages {

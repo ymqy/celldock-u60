@@ -96,6 +96,7 @@ enum ModemHardwareFamily: Equatable {
 enum ModemVoiceBackend: Equatable {
     case nativeQPCMV
     case injectedQDC507
+    case u60UDPBridge
 }
 
 enum ModemVoiceCapability: Equatable {
@@ -137,6 +138,7 @@ struct VoiceCapabilityVerificationStore {
         switch backend {
         case .nativeQPCMV: return "\(imei)|qpcmv"
         case .injectedQDC507: return "\(imei)|qdc507"
+        case .u60UDPBridge: return "\(imei)|u60udp"
         }
     }
 
