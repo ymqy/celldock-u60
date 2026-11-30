@@ -23,6 +23,14 @@ final class AppState: ObservableObject {
     lazy var voWiFiController = VoWiFiController(appState: self)
     lazy var moduleThroughputMonitor = ModuleThroughputMonitor(appState: self)
     @Published private(set) var modem = ModemSnapshot()
+    // MARK: - U60 wireless (ZTE U60 Pro / zte-agent) communication module
+    let u60ConfigStore = U60ConfigStore.shared
+    private(set) lazy var u60Session = U60ModemSession(configStore: u60ConfigStore)
+    @Published private(set) var u60ModemSnapshot = ModemSnapshot()
+    @Published private(set) var u60RadioNetSelect: String?
+    @Published private(set) var isChangingU60RadioMode = false
+    private var usbModemSnapshot = ModemSnapshot()
+    private var u60ConfigCancellable: AnyCancellable?
     @Published private(set) var euicc = EUICCSnapshot.empty
     @Published private(set) var network = CellularNetworkStatus()
     /// Colour and number of every module this Mac has seen, so history keeps
@@ -493,51 +501,71 @@ final class AppState: ObservableObject {
     /// AT session contributes its live SIM/radio snapshot; other devices remain
     /// visible as discovered modules until the session manager activates them.
     var cellularModules: [CellularModuleSummary] {
+        var modules: [CellularModuleSummary]
         if discoveredModemDevices.isEmpty {
-            guard modem.state != .disconnected else { return [] }
-            let id = CellularModuleID.compatibilityPrimary
-            return [
-                CellularModuleSummary(
-                    id: id,
-                    displayName: L10n.tr("模组 %lld", Int64(1)),
-                    modem: modem,
-                    network: network,
-                    cardKind: euicc.cardKind,
-                    isActiveSession: true,
-                    isPrimaryData: networkMode(for: id) == .preferred
+            if usbModemSnapshot.state != .disconnected {
+                let id = CellularModuleID.compatibilityPrimary
+                modules = [
+                    CellularModuleSummary(
+                        id: id,
+                        displayName: L10n.tr("模组 %lld", Int64(1)),
+                        modem: usbModemSnapshot,
+                        network: network,
+                        cardKind: euicc.cardKind,
+                        isActiveSession: true,
+                        isPrimaryData: networkMode(for: id) == .preferred
+                    )
+                ]
+            } else {
+                modules = []
+            }
+        } else {
+            modules = discoveredModemDevices.enumerated().map { index, device in
+                let isActive = device.locationID == activeModemLocationID
+                let moduleSnapshot = isActive ? usbModemSnapshot : (
+                    auxiliaryModemSnapshots[device.locationID] ?? ModemSnapshot(
+                        state: .connected,
+                        usbIdentity: device.usbIdentity,
+                        usbLocationID: device.locationID,
+                        usbRegistryID: device.registryID,
+                        usbVendorName: device.usbVendorName,
+                        usbProductName: device.usbProductName,
+                        hardwareFamily: device.hardwareFamily,
+                        simState: .initializing,
+                        endpointDescription: "USB location \(device.locationDescription)",
+                        lastError: L10n.tr("模组已被 IOKit 发现，正在建立独立 AT 监控会话。")
+                    )
                 )
-            ]
+                let cardKind = isActive
+                    ? euicc.cardKind
+                    : (auxiliaryEUICCSnapshots[device.locationID]?.cardKind ?? .unknown)
+                return CellularModuleSummary(
+                    id: device.moduleID,
+                    displayName: L10n.tr("模组 %lld", Int64(index + 1)),
+                    modem: moduleSnapshot,
+                    network: networkStatus(for: device.moduleID),
+                    cardKind: cardKind,
+                    isActiveSession: isActive || secondaryModemServices[device.locationID] != nil,
+                    isPrimaryData: networkMode(for: device.moduleID) == .preferred
+                )
+            }
         }
 
-        return discoveredModemDevices.enumerated().map { index, device in
-            let isActive = device.locationID == activeModemLocationID
-            let moduleSnapshot = isActive ? modem : (
-                auxiliaryModemSnapshots[device.locationID] ?? ModemSnapshot(
-                    state: .connected,
-                    usbIdentity: device.usbIdentity,
-                    usbLocationID: device.locationID,
-                    usbRegistryID: device.registryID,
-                    usbVendorName: device.usbVendorName,
-                    usbProductName: device.usbProductName,
-                    hardwareFamily: device.hardwareFamily,
-                    simState: .initializing,
-                    endpointDescription: "USB location \(device.locationDescription)",
-                    lastError: L10n.tr("模组已被 IOKit 发现，正在建立独立 AT 监控会话。")
+        // Wireless U60 Pro module, attached whenever enabled, independent of USB.
+        if u60ConfigStore.config.isEnabled {
+            modules.append(
+                CellularModuleSummary(
+                    id: .u60Wireless,
+                    displayName: u60ConfigStore.config.displayName,
+                    modem: u60ModemSnapshot,
+                    network: CellularNetworkStatus(),
+                    cardKind: .physicalSIM,
+                    isActiveSession: u60ModemSnapshot.isConnected,
+                    isPrimaryData: false
                 )
             )
-            let cardKind = isActive
-                ? euicc.cardKind
-                : (auxiliaryEUICCSnapshots[device.locationID]?.cardKind ?? .unknown)
-            return CellularModuleSummary(
-                id: device.moduleID,
-                displayName: L10n.tr("模组 %lld", Int64(index + 1)),
-                modem: moduleSnapshot,
-                network: networkStatus(for: device.moduleID),
-                cardKind: cardKind,
-                isActiveSession: isActive || secondaryModemServices[device.locationID] != nil,
-                isPrimaryData: networkMode(for: device.moduleID) == .preferred
-            )
         }
+        return modules
     }
 
     var currentCommunicationModule: CellularModuleSummary? {
@@ -663,6 +691,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.modemService.start()
             self.secondaryModemServices.values.forEach { $0.start() }
+            if self.u60ConfigStore.config.isEnabled { self.u60Session.start() }
             self.modemInventoryService.start()
             self.modemInventoryService.refresh()
             self.localCallAPIController.start()
@@ -750,7 +779,8 @@ final class AppState: ObservableObject {
             if let locationID = snapshot.usbLocationID {
                 self.activeModemLocationID = locationID
             }
-            self.modem = snapshot
+            self.usbModemSnapshot = snapshot
+            self.updatePrimaryDisplayedModem()
             self.rememberModuleIdentity(of: snapshot)
             self.reconcileDiscoveredModuleRoles()
             self.reconcileSecondaryModemServices()
@@ -801,6 +831,55 @@ final class AppState: ObservableObject {
                 moduleID: self.activeCommunicationModuleID
             )
         }
+
+        // MARK: U60 wireless communication module
+        u60Session.onSnapshot = { [weak self] snapshot in
+            guard let self else { return }
+            self.u60ModemSnapshot = snapshot
+            self.updatePrimaryDisplayedModem()
+            self.reconcileU60CommunicationSelection()
+        }
+        u60Session.onMessages = { [weak self] incoming, isInitialSync in
+            self?.handleIncomingMessages(
+                incoming,
+                moduleID: .u60Wireless,
+                isInitialSync: isInitialSync
+            )
+        }
+        u60Session.onCallSnapshot = { [weak self] snapshot in
+            self?.handleCallSnapshot(snapshot, moduleID: .u60Wireless)
+        }
+        u60Session.onRadioNetSelect = { [weak self] netSelect in
+            self?.u60RadioNetSelect = netSelect
+        }
+        u60Session.onLastError = { _ in }
+        u60ConfigCancellable = u60ConfigStore.$config.sink { [weak self] config in
+            guard let self else { return }
+            Task { @MainActor in
+                if config.isEnabled {
+                    self.u60Session.start()
+                } else {
+                    self.u60Session.stop()
+                    self.u60ModemSnapshot = ModemSnapshot()
+                    self.u60RadioNetSelect = nil
+                    self.moduleCallSnapshots[.u60Wireless] = CallSnapshot(moduleID: .u60Wireless)
+                    if self.currentCommunicationModuleID == .u60Wireless {
+                        self.currentCommunicationModuleID = self.usbModemSnapshot.state != .disconnected
+                            ? self.activeCommunicationModuleID
+                            : .compatibilityPrimary
+                        if self.activeCallModuleID == nil {
+                            self.call = self.moduleCallSnapshots[self.currentCommunicationModuleID ?? .compatibilityPrimary]
+                                ?? CallSnapshot(moduleID: self.currentCommunicationModuleID)
+                        }
+                    }
+                }
+                self.updatePrimaryDisplayedModem()
+            }
+        }
+        if u60ConfigStore.config.isEnabled {
+            u60Session.start()
+        }
+
         networkController.onStatus = { [weak self] status in
             guard let self else { return }
             self.network = status
@@ -961,6 +1040,7 @@ final class AppState: ObservableObject {
         modemInventoryService.refresh()
         modemService.refresh()
         for service in secondaryModemServices.values { service.refresh() }
+        u60Session.refresh()
         networkController.refresh()
         if modem.simReady {
             if euicc.cardKind == .eUICC {
@@ -1122,10 +1202,6 @@ final class AppState: ObservableObject {
         let services = [modemService] + Array(secondaryModemServices.values)
         // Retain the services so a cancelled quit can restart every module after
         // all shutdown callbacks finish, including modules that closed cleanly.
-        guard !services.isEmpty else {
-            completion(true)
-            return
-        }
         let group = DispatchGroup()
         var allClean = true
         for service in services {
@@ -1134,6 +1210,12 @@ final class AppState: ObservableObject {
                 allClean = allClean && clean
                 group.leave()
             }
+        }
+        // U60 wireless session shutdown.
+        group.enter()
+        u60Session.shutdown { clean in
+            allClean = allClean && clean
+            group.leave()
         }
         group.notify(queue: .main) { completion(allClean) }
     }
@@ -1159,7 +1241,63 @@ final class AppState: ObservableObject {
         return secondaryModemServices[locationID]
     }
 
+    /// Communication-session dispatch. `.u60Wireless` routes to the wireless
+    /// `U60ModemSession`; `.compatibilityPrimary` falls back to U60 when no USB
+    /// module is connected and U60 is enabled.
+    func communicationSession(for moduleID: CellularModuleID?) -> (any CellularModemSessionProtocol)? {
+        let requestedID = communicationModuleID(requested: moduleID)
+        if requestedID == .u60Wireless { return u60Session }
+        if requestedID == .compatibilityPrimary,
+           usbModemSnapshot.state == .disconnected,
+           u60ConfigStore.config.isEnabled {
+            return u60Session
+        }
+        return modemService(for: requestedID)
+    }
+
+    /// Recompute the primary displayed modem: USB when present, else U60 when
+    /// wireless U60 is enabled, else disconnected USB.
+    func updatePrimaryDisplayedModem() {
+        if usbModemSnapshot.state != .disconnected {
+            modem = usbModemSnapshot
+        } else if u60ConfigStore.config.isEnabled {
+            modem = u60ModemSnapshot
+        } else {
+            modem = usbModemSnapshot
+        }
+    }
+
+    /// Auto-select `.u60Wireless` when U60 is ready and no usable communication
+    /// module is currently selected.
+    private func reconcileU60CommunicationSelection() {
+        guard u60ConfigStore.config.isEnabled, u60ModemSnapshot.isConnected else { return }
+        let current = currentCommunicationModuleID
+        if current == .u60Wireless { return }
+
+        // Already on a usable USB communication module?
+        if let current, current != .compatibilityPrimary {
+            if usbModemSnapshot.state != .disconnected, moduleSnapshot(for: current).isConnected {
+                return
+            }
+        }
+
+        let usbConnected = usbModemSnapshot.state != .disconnected
+        let usbUsable = current != nil
+            && current != .compatibilityPrimary
+            && usbConnected
+            && moduleSnapshot(for: current!).isConnected
+        if usbUsable { return }
+
+        if current == nil || current == .compatibilityPrimary || !usbConnected {
+            currentCommunicationModuleID = .u60Wireless
+            if activeCallModuleID == nil {
+                call = moduleCallSnapshots[.u60Wireless] ?? CallSnapshot(moduleID: .u60Wireless)
+            }
+        }
+    }
+
     private func moduleSnapshot(for moduleID: CellularModuleID) -> ModemSnapshot {
+        if moduleID == .u60Wireless { return u60ModemSnapshot }
         if moduleID == activeCommunicationModuleID { return modem }
         guard let locationID = locationID(for: moduleID) else { return ModemSnapshot() }
         return auxiliaryModemSnapshots[locationID] ?? ModemSnapshot()
@@ -1520,10 +1658,37 @@ final class AppState: ObservableObject {
         return call
     }
 
+    /// Switch U60 cellular radio mode (e.g. `WL_AND_5G`, `Only_LTE`, `Only_WCDMA`).
+    /// Only the router baseband radio mode changes; Mac routing and LAN/uplink
+    /// are untouched.
+    func setU60NetworkMode(_ netSelect: String) {
+        guard !isChangingU60RadioMode else { return }
+        isChangingU60RadioMode = true
+        dismissTransientMessage()
+        u60Session.setNetworkMode(netSelect) { [weak self] result in
+            guard let self else { return }
+            self.isChangingU60RadioMode = false
+            self.show(result)
+            self.u60Session.refresh()
+        }
+    }
+
+    func testU60Connection() {
+        u60Session.testConnection { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.presentTransientMessage(L10n.tr("U60 连接成功。"))
+            case let .failure(error):
+                self.presentTransientMessage(L10n.tr("U60 连接失败：%@", error.localizedDescription), isError: true)
+            }
+        }
+    }
+
     func retryCallInitialization(for moduleID: CellularModuleID? = nil) {
         guard !isChangingCall else { return }
         let targetModuleID = moduleID ?? activeCallModuleID ?? currentCommunicationModuleID
-        guard let service = modemService(for: targetModuleID) else {
+        guard let service = communicationSession(for: targetModuleID) else {
             presentTransientMessage(L10n.tr("所选通信模组尚未就绪。"), isError: true)
             return
         }
@@ -2639,7 +2804,7 @@ final class AppState: ObservableObject {
             presentTransientMessage(L10n.tr("正在修复蜂窝网络连接，请稍后再切换卡槽。"), isError: true)
             return
         }
-        guard let service = modemService(for: moduleID) else {
+        guard moduleID != .u60Wireless, let service = modemService(for: moduleID) else {
             presentTransientMessage(L10n.tr("所选模组尚未就绪。"), isError: true)
             return
         }
@@ -2676,7 +2841,7 @@ final class AppState: ObservableObject {
         completion: @escaping (ModemActionResult) -> Void
     ) {
         let moduleID = communicationModuleID(requested: requestedModuleID)
-        guard let service = modemService(for: moduleID) else {
+        guard let service = communicationSession(for: moduleID) else {
             let result = ModemActionResult.failure(L10n.tr("当前通信模组尚未就绪。"))
             show(result)
             completion(result)
@@ -2720,7 +2885,7 @@ final class AppState: ObservableObject {
 
     func answerCall(completion: @escaping (ModemActionResult) -> Void) {
         let moduleID = activeCallModuleID ?? call.moduleID
-        guard let service = modemService(for: moduleID) else {
+        guard let service = communicationSession(for: moduleID) else {
             let result = ModemActionResult.failure(L10n.tr("来电模组已断开。"))
             show(result)
             completion(result)
@@ -2754,7 +2919,7 @@ final class AppState: ObservableObject {
             completion(.failure(L10n.tr("通话操作正在进行，请稍后重试。")))
             return
         }
-        guard let service = modemService(for: activeCallModuleID ?? call.moduleID) else {
+        guard let service = communicationSession(for: activeCallModuleID ?? call.moduleID) else {
             let result = ModemActionResult.failure(L10n.tr("通话模组已断开。"))
             show(result)
             completion(result)
@@ -2770,7 +2935,7 @@ final class AppState: ObservableObject {
     }
 
     func setCallMuted(_ muted: Bool) {
-        modemService(for: activeCallModuleID ?? call.moduleID)?.setCallMuted(muted)
+        communicationSession(for: activeCallModuleID ?? call.moduleID)?.setCallMuted(muted)
     }
 
     func startCallRecording() {
@@ -2819,7 +2984,7 @@ final class AppState: ObservableObject {
     }
 
     func sendDTMF(_ tone: String) {
-        guard let service = modemService(for: activeCallModuleID ?? call.moduleID) else { return }
+        guard let service = communicationSession(for: activeCallModuleID ?? call.moduleID) else { return }
         service.sendDTMF(tone) { [weak self] result in
             self?.show(result)
         }
@@ -2843,7 +3008,7 @@ final class AppState: ObservableObject {
         }
         guard !isExecutingAT else { return }
         isExecutingAT = true
-        guard let service = modemService(for: moduleID) else {
+        guard let service = communicationSession(for: moduleID) else {
             isExecutingAT = false
             completion(ATConsoleExecutionResult(
                 command: command,
@@ -2875,7 +3040,7 @@ final class AppState: ObservableObject {
             ))
             return
         }
-        guard let service = modemService(for: moduleID) else {
+        guard let service = communicationSession(for: moduleID) else {
             completion(.failure(
                 L10n.tr("所选模组尚未就绪，无法发送短信。"),
                 isDeliveryUncertain: false
@@ -3009,6 +3174,9 @@ final class AppState: ObservableObject {
         messageStore.markRead(id: message.id)
         messages = messageStore.messages
         scheduleVerificationAutoDelete()
+        if message.moduleID == .u60Wireless {
+            u60Session.markMessagesRead([message])
+        }
     }
 
     func markRead(_ conversationMessages: [SMSMessage]) {
@@ -3016,6 +3184,10 @@ final class AppState: ObservableObject {
         messageStore.markRead(ids: Set(conversationMessages.map(\.id)))
         messages = messageStore.messages
         scheduleVerificationAutoDelete()
+        let u60Messages = conversationMessages.filter { $0.moduleID == .u60Wireless }
+        if !u60Messages.isEmpty {
+            u60Session.markMessagesRead(u60Messages)
+        }
     }
 
     func markAllRead() {
@@ -3053,7 +3225,7 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.scheduleVerificationAutoDelete() }
             return
         }
-        guard let service = modemService(for: currentMessage.moduleID) else {
+        guard let service = communicationSession(for: currentMessage.moduleID) else {
             deletingMessageIDs.remove(currentMessage.id)
             if automatically {
                 verificationAutoDeleteRetryDates[currentMessage.id] = Date().addingTimeInterval(5 * 60)

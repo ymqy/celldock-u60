@@ -7,7 +7,23 @@ export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$ROOT/.build/caches/c
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$ROOT/.build/caches/swiftpm}"
 mkdir -p "$ROOT/.build/self-tests"
 
+# The CLT-only toolchain ships MacOSX27.2.sdk, which lacks SwiftUIMacros and
+# breaks SwiftUI-free compiles too. When no Xcode is installed and SDKROOT was
+# not provided, pin the 26.x SDK and pass it explicitly to every swiftc and
+# `xcrun swift` call below. Without the SDK path the array stays empty and the
+# toolchain default applies.
+SWIFT_SDK_FLAGS=()
+if [[ -z "${SDKROOT:-}" && ! -d /Applications/Xcode.app \
+      && ! -d /Applications/Xcode-beta.app \
+      && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]]; then
+  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
+fi
+if [[ -n "${SDKROOT:-}" ]]; then
+  SWIFT_SDK_FLAGS=(-sdk "$SDKROOT" -target arm64-apple-macosx14.0)
+fi
+
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 -parse-as-library \
   "$ROOT/Sources/CellDock/AppLanguage.swift" \
   "$ROOT/Sources/CellDock/CellularModuleID.swift" \
@@ -36,10 +52,10 @@ for language in zh-Hans en ja fr; do
 done
 "$ROOT/scripts/check_localizations.py"
 
-xcrun swift "$ROOT/scripts/build_module_voice_payload.swift" \
+xcrun swift "${SWIFT_SDK_FLAGS[@]}" "$ROOT/scripts/build_module_voice_payload.swift" \
   "$ROOT/Resources/ModuleVoice" \
   "$ROOT/.build/self-tests/ModuleVoice.payload" >/dev/null
-xcrun swift "$ROOT/scripts/build_module_voice_payload.swift" \
+xcrun swift "${SWIFT_SDK_FLAGS[@]}" "$ROOT/scripts/build_module_voice_payload.swift" \
   "$ROOT/Resources/ModuleVoice" \
   "$ROOT/.build/self-tests/ModuleVoice.second.payload" >/dev/null
 cmp \
@@ -47,6 +63,7 @@ cmp \
   "$ROOT/.build/self-tests/ModuleVoice.second.payload"
 
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 \
   "$ROOT/Sources/CellDock/AppLanguage.swift" \
   "$ROOT/Sources/CellDock/AppIdentityMigration.swift" \
@@ -107,6 +124,7 @@ swiftc \
 "$ROOT/.build/self-tests/CellDockSelfTests"
 
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 \
   "$ROOT/Sources/CellDock/SMSVerificationCode.swift" \
   "$ROOT/Sources/CellDock/SMSContentDetector.swift" \
@@ -116,6 +134,7 @@ swiftc \
 "$ROOT/.build/self-tests/SMSContentSelfTests"
 
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 \
   "$ROOT/Sources/CellDock/AppLanguage.swift" \
   "$ROOT/Sources/CellDock/AppIdentityMigration.swift" \
@@ -133,6 +152,7 @@ swiftc \
 "$ROOT/.build/self-tests/CallRecordingSelfTests"
 
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 \
   "$ROOT/Sources/CellDock/AppLanguage.swift" \
   "$ROOT/Sources/CellDock/PhoneNumberNormalizer.swift" \
@@ -145,6 +165,7 @@ swiftc \
 "$ROOT/.build/self-tests/ContactStoreSelfTests"
 
 swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
   -swift-version 5 \
   "$ROOT/Sources/CellDock/SMSForwardingSigning.swift" \
   "$ROOT/Tests/SMSForwardingSelfTests/main.swift" \
@@ -218,3 +239,38 @@ xcrun clang \
   -o "$ROOT/.build/self-tests/CEuiccCoreSelfTests"
 
 "$ROOT/.build/self-tests/CEuiccCoreSelfTests"
+
+# ---- U60 wireless (ZTE U60 Pro / zte-agent) standalone self tests ----
+mkdir -p "$ROOT/.build/self-tests"
+
+swiftc \
+  "${SWIFT_SDK_FLAGS[@]}" \
+  -swift-version 5 \
+  "$ROOT/Sources/CellDock/AppLanguage.swift" \
+  "$ROOT/Sources/CellDock/CellularModuleID.swift" \
+  "$ROOT/Sources/CellDock/CallModels.swift" \
+  "$ROOT/Sources/CellDock/CallATParser.swift" \
+  "$ROOT/Sources/CellDock/Models.swift" \
+  "$ROOT/Sources/CellDock/NetworkThroughput.swift" \
+  "$ROOT/Sources/CellDock/PhoneNumberNormalizer.swift" \
+  "$ROOT/Sources/CellDock/ATConsoleModels.swift" \
+  "$ROOT/Sources/CellDock/CellularModuleModels.swift" \
+  "$ROOT/Sources/CellDock/CarrierNameFormatter.swift" \
+  "$ROOT/Sources/CellDockNetworkIPC/CellDockNetworkIPC.swift" \
+  "$ROOT/Sources/CellDock/ATResponseParser.swift" \
+  "$ROOT/Sources/CellDock/SMSVerificationCode.swift" \
+  "$ROOT/Sources/CellDock/SMSPDUDecoder.swift" \
+  "$ROOT/Sources/CellDock/EUICCModels.swift" \
+  "$ROOT/Sources/CellDock/U60/U60ConfigStore.swift" \
+  "$ROOT/Sources/CellDock/U60/U60APIClient.swift" \
+  "$ROOT/Sources/CellDock/U60/U60UDPAudioTransport.swift" \
+  "$ROOT/Sources/CellDock/U60/U60ModemSession.swift" \
+  "$ROOT/Tests/U60SelfTests/Stubs.swift" \
+  "$ROOT/Tests/U60SelfTests/main.swift" \
+  -framework AppKit \
+  -framework AVFoundation \
+  -framework AudioToolbox \
+  -framework Security \
+  -o "$ROOT/.build/self-tests/U60SelfTests"
+
+"$ROOT/.build/self-tests/U60SelfTests"

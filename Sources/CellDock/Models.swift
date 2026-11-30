@@ -706,6 +706,9 @@ struct ModemSnapshot: Equatable {
             guard let usbNetMode else { return .inspecting }
             return usbNetMode == 1 ? .ready : .needsECMSwitch(usbNetMode)
         }
+        if normalizedIdentity == "ZTE:U60PRO" {
+            return .ready
+        }
         guard normalizedIdentity == "2C7C:0125" else {
             return .unsupportedIdentity(normalizedIdentity)
         }

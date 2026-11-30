@@ -497,6 +497,10 @@ struct CellDockSettingsView: View {
         VStack(spacing: 16) {
             moduleStatusStrip
 
+            settingsSection(title: L10n.tr("ZTE U60 Pro 无线接入")) {
+                U60SettingsSection(appState: appState).padding(16)
+            }
+
             settingsSection(title: L10n.tr("本地通话 API")) {
                 LocalCallAPISettingsView(controller: appState.localCallAPIController)
                     .padding(16)

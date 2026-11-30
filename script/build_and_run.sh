@@ -34,6 +34,30 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-beta.app/Contents/Develo
   export DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer
 fi
 
+# A CommandLineTools-only install ships MacOSX27.2.sdk, which lacks the
+# SwiftUIMacros plugin. When neither Xcode is installed and SDKROOT was not
+# provided, pin the 26.x SDK and forward it to SwiftPM explicitly. Without the
+# SDK path the flag array stays empty and the toolchain default applies.
+SDK_BUILD_FLAGS=()
+if [[ -z "${SDKROOT:-}" \
+      && ! -d /Applications/Xcode.app \
+      && ! -d /Applications/Xcode-beta.app \
+      && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]]; then
+  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
+fi
+if [[ -n "${SDKROOT:-}" ]]; then
+  SDK_BUILD_FLAGS=(
+    -Xswiftc -sdk -Xswiftc "$SDKROOT"
+    -Xcc -isysroot -Xcc "$SDKROOT"
+  )
+fi
+
+# Let xcrun itself resolve the pinned SDK as well (equivalent to
+# `xcrun ${SDKROOT:+--sdk "$SDKROOT"}`, spelled as an array because zsh does
+# not word-split the substitution). Empty when SDKROOT is unset.
+XCRUN_SDK_ARGS=()
+[[ -n "${SDKROOT:-}" ]] && XCRUN_SDK_ARGS=(--sdk "$SDKROOT")
+
 mkdir -p \
   "$WORKSPACE_HOME" \
   "$WORKSPACE_CACHE/clang" \
@@ -47,8 +71,8 @@ export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$WORKSPACE_
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 
 cd "$ROOT_DIR"
-xcrun swift build --disable-sandbox -Xswiftc -disable-sandbox
-BIN_DIR="$(xcrun swift build --disable-sandbox -Xswiftc -disable-sandbox --show-bin-path)"
+xcrun "${XCRUN_SDK_ARGS[@]}" swift build --disable-sandbox -Xswiftc -disable-sandbox "${SDK_BUILD_FLAGS[@]}"
+BIN_DIR="$(xcrun "${XCRUN_SDK_ARGS[@]}" swift build --disable-sandbox -Xswiftc -disable-sandbox --show-bin-path "${SDK_BUILD_FLAGS[@]}")"
 # Restore the real $HOME so codesign below can find the login keychain;
 # the sandboxed $HOME above is only for isolating the SwiftPM build cache.
 export HOME="$REAL_HOME"
@@ -94,7 +118,7 @@ cp -R "$ROOT_DIR/Resources/Localization/"*.lproj "$APP_RESOURCES/"
 mkdir -p "$APP_RESOURCES/Sounds"
 cp "$ROOT_DIR/Resources/Sounds/"* "$APP_RESOURCES/Sounds/"
 if [[ -d "$ROOT_DIR/Resources/ModuleVoice" ]]; then
-  xcrun swift "$ROOT_DIR/scripts/build_module_voice_payload.swift" \
+  xcrun "${XCRUN_SDK_ARGS[@]}" swift "$ROOT_DIR/scripts/build_module_voice_payload.swift" \
     "$ROOT_DIR/Resources/ModuleVoice" \
     "$APP_RESOURCES/ModuleVoice.payload" >/dev/null
 fi
@@ -145,6 +169,12 @@ open_app() {
 }
 
 case "$MODE" in
+  build)
+    # Package only: the build, bundle and codesign steps above already ran;
+    # do not launch the GUI app.
+    print "CellDock build verified: $APP_BUNDLE"
+    exit 0
+    ;;
   run)
     open_app
     ;;
@@ -172,7 +202,7 @@ case "$MODE" in
     print "CellDock launch verified: $APP_BINARY (pid $LAUNCHED_PID)"
     ;;
   *)
-    print -u2 "usage: $0 [run|--debug|--logs|--telemetry|--verify]"
+    print -u2 "usage: $0 [build|run|--debug|--logs|--telemetry|--verify]"
     exit 2
     ;;
 esac

@@ -26,3 +26,4 @@ tmp/
 # Project-specific
 website/
 .codex/
+dist/
