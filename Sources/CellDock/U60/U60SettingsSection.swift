@@ -51,6 +51,10 @@ struct U60SettingsSection: View {
             HStack(spacing: 10) {
                 Button(L10n.tr("保存到钥匙串")) {
                     store.setPassword(passwordDraft)
+                    passwordDraft = ""
+                    if store.config.isEnabled && store.hasPassword {
+                        appState.testU60Connection()
+                    }
                 }
                 .adaptiveGlassButton()
                 Text(store.hasPassword ? L10n.tr("已保存密码") : L10n.tr("未设置密码"))

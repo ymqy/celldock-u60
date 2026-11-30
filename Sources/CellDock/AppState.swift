@@ -837,6 +837,8 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.u60ModemSnapshot = snapshot
             self.updatePrimaryDisplayedModem()
+            self.updateMenuBarIconVisibility()
+            self.handleInitialSetupSnapshot(self.modem)
             self.reconcileU60CommunicationSelection()
         }
         u60Session.onMessages = { [weak self] incoming, isInitialSync in
@@ -874,10 +876,18 @@ final class AppState: ObservableObject {
                     }
                 }
                 self.updatePrimaryDisplayedModem()
+                self.updateMenuBarIconVisibility()
+                self.handleInitialSetupSnapshot(self.modem)
             }
         }
         if u60ConfigStore.config.isEnabled {
             u60Session.start()
+        }
+        if u60ConfigStore.config.isEnabled && !u60ConfigStore.hasPassword {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.u60ConfigStore.config.isEnabled, !self.u60ConfigStore.hasPassword else { return }
+                self.presentTransientMessage(L10n.tr("请在设置 → 蜂窝与通信中填写 U60 管理员密码以连接。"), isError: false)
+            }
         }
 
         networkController.onStatus = { [weak self] status in
@@ -1018,6 +1028,9 @@ final class AppState: ObservableObject {
         modemInventoryService.refresh()
         modemService.refresh()
         for service in secondaryModemServices.values { service.refresh() }
+        if u60ConfigStore.config.isEnabled {
+            u60Session.refresh()
+        }
         networkController.refresh()
         // Look again once the links have had time to come back by themselves;
         // nothing else is guaranteed to publish a change at that moment.
@@ -3368,7 +3381,25 @@ final class AppState: ObservableObject {
         UserDefaults.standard.bool(forKey: Self.initialSetupCompletedKey)
     }
 
+    /// Wireless U60 is enabled while no USB modem is attached: the physical
+    /// USB QDC507 first-launch modal would be noise, so suppress it.
+    private var shouldSuppressUSBInitialSetupPrompt: Bool {
+        u60ConfigStore.config.isEnabled && usbModemSnapshot.state == .disconnected
+    }
+
     private func handleInitialSetupSnapshot(_ snapshot: ModemSnapshot) {
+        if snapshot.initialSetupState == .ready {
+            recordInitialSetupSuccess()
+            return
+        }
+        if shouldSuppressUSBInitialSetupPrompt {
+            initialSetupPromptTask?.cancel()
+            initialSetupPromptTask = nil
+            if initialSetupPresentationIsActive || InitialSetupWindowController.shared.isVisible {
+                recordInitialSetupSuccess()
+            }
+            return
+        }
         switch snapshot.initialSetupState {
         case .ready:
             recordInitialSetupSuccess()
@@ -3396,6 +3427,7 @@ final class AppState: ObservableObject {
         afterNanoseconds delay: UInt64 = 2_500_000_000
     ) {
         guard !hasCompletedInitialSetup,
+              !shouldSuppressUSBInitialSetupPrompt,
               !initialSetupWasPresentedForCurrentInsertion,
               initialSetupPromptTask == nil else {
             return
@@ -3405,6 +3437,7 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.initialSetupPromptTask = nil
             guard !self.hasCompletedInitialSetup else { return }
+            guard !self.shouldSuppressUSBInitialSetupPrompt else { return }
             switch self.modem.initialSetupState {
             case .ready:
                 self.recordInitialSetupSuccess()

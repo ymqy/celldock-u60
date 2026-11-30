@@ -31,7 +31,7 @@ struct U60ConnectionConfig: Codable, Equatable {
     var displayName: String
 
     init(
-        isEnabled: Bool = false,
+        isEnabled: Bool = true,
         endpointMode: U60EndpointMode = .autoDualStack,
         customBaseURL: String = U60ConnectionConfig.defaultIPv6BaseURL,
         displayName: String = "ZTE U60 Pro"
@@ -55,7 +55,7 @@ struct U60ConnectionConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         endpointMode = try container.decodeIfPresent(U60EndpointMode.self, forKey: .endpointMode) ?? .autoDualStack
         customBaseURL = try container.decodeIfPresent(String.self, forKey: .customBaseURL) ?? U60ConnectionConfig.defaultIPv6BaseURL
         displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? U60ConnectionConfig.defaultDisplayName

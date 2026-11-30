@@ -257,7 +257,9 @@ struct CellDockSettingsView: View {
 
     private func resolveInitialSettingsCategoryIfNeeded() {
         guard !didResolveInitialCategory else { return }
-        selectedCategory = .general
+        selectedCategory = (appState.u60ConfigStore.config.isEnabled && !appState.u60ConfigStore.hasPassword)
+            ? .communications
+            : .general
         didResolveInitialCategory = true
     }
 

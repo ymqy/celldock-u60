@@ -215,10 +215,18 @@ do {
 
 do {
     let config = U60ConnectionConfig()
-    checkEqual(config.isEnabled, false, "isEnabled default false")
+    checkEqual(config.isEnabled, true, "isEnabled default true")
     checkEqual(config.endpointMode, .autoDualStack, "endpointMode default autoDualStack")
     checkEqual(config.customBaseURL, "http://[fd00:60::1]:9090", "customBaseURL default")
     checkEqual(config.displayName, "ZTE U60 Pro", "displayName default")
+
+    // Missing isEnabled in stored JSON must decode as enabled (first launch).
+    let decodedEmpty = try? JSONDecoder().decode(U60ConnectionConfig.self, from: Data("{}".utf8))
+    checkEqual(decodedEmpty?.isEnabled, true, "decoder missing isEnabled defaults true")
+
+    // An explicit false must still decode as false.
+    let decodedFalse = try? JSONDecoder().decode(U60ConnectionConfig.self, from: Data(#"{"isEnabled":false}"#.utf8))
+    checkEqual(decodedFalse?.isEnabled, false, "decoder explicit false stays false")
 
     let dual = U60ConnectionConfig(endpointMode: .autoDualStack).candidateBaseURLs(env: [:])
     checkEqual(dual.count, 2, "dual stack count")
