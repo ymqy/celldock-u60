@@ -177,11 +177,12 @@ enum CellDockReleaseComparison {
             if remote != local { return remote > local }
             return (remoteBuild ?? 0) > (localBuild ?? 0)
         }
-        // Fall back to a trimmed string comparison when either side cannot be
-        // parsed as a semantic version.
+        // Never treat an unparseable/non-semver remote tag with a different
+        // name (or empty string) as newer than the installed app; only allow
+        // a higher integer build when the non-empty version strings match.
         let remoteText = remoteVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let localText = localVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remoteText != localText { return remoteText != localText }
+        guard !remoteText.isEmpty, remoteText == localText else { return false }
         return (remoteBuild ?? 0) > (localBuild ?? 0)
     }
 

@@ -514,28 +514,41 @@ final class UpdaterManager: NSObject, ObservableObject {
                     }
                 }
             }
-            let zipURL = stagingDirectory.appendingPathComponent(zipAsset.name)
+            defer { try? FileManager.default.removeItem(at: downloadedZIP) }
+            let safeZipName = URL(fileURLWithPath: zipAsset.name).lastPathComponent
+            let zipURL = stagingDirectory.appendingPathComponent(
+                safeZipName.isEmpty ? "CellDock-macOS-universal.zip" : safeZipName
+            )
             try FileManager.default.moveItem(at: downloadedZIP, to: zipURL)
 
             phase = .verifying
             let zipData = try Data(contentsOf: zipURL)
-            if let manifest = update.manifest {
-                guard let publicKey = publicEd25519Key, !publicKey.isEmpty else {
-                    throw CellDockUpdateVerificationError.invalidPublicKey
+            let configuredPublicKey = publicEd25519Key?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !configuredPublicKey.isEmpty {
+                // SUPublicEDKey is configured: signed release-manifest.json is
+                // mandatory; never silently downgrade to unsigned installation.
+                guard let manifest = update.manifest else {
+                    throw CellDockUpdateVerificationError.ed25519VerificationFailed
                 }
                 try CellDockReleaseComparison.verifySHA256(data: zipData, expectedHex: manifest.zipSHA256)
                 try CellDockReleaseComparison.verifyEd25519(
                     data: zipData,
                     signatureBase64: manifest.zipEd25519Signature,
-                    publicKeyBase64: publicKey
+                    publicKeyBase64: configuredPublicKey
                 )
+            } else if update.manifest != nil {
+                throw CellDockUpdateVerificationError.invalidPublicKey
             } else if let sumsAsset = update.release.assets.first(where: { $0.name == "SHA256SUMS.txt" }) {
                 let sumsURL = try await downloadAsset(sumsAsset, token: token)
                 defer { try? FileManager.default.removeItem(at: sumsURL) }
                 let sumsText = String(data: try Data(contentsOf: sumsURL), encoding: .utf8) ?? ""
-                if let expected = CellDockReleaseComparison.parseSHA256(forAsset: zipAsset.name, in: sumsText) {
-                    try CellDockReleaseComparison.verifySHA256(data: zipData, expectedHex: expected)
+                guard let expected = CellDockReleaseComparison.parseSHA256(forAsset: safeZipName, in: sumsText) else {
+                    throw CellDockUpdateVerificationError.invalidSHA256Format
                 }
+                try CellDockReleaseComparison.verifySHA256(data: zipData, expectedHex: expected)
+            } else {
+                throw CellDockUpdateVerificationError.invalidSHA256Format
             }
 
             let extractedDirectory = stagingDirectory.appendingPathComponent("extracted")
@@ -568,6 +581,10 @@ final class UpdaterManager: NSObject, ObservableObject {
                 kill -0 "$OLD_PID" 2>/dev/null || break
                 sleep 0.1
             done
+            if kill -0 "$OLD_PID" 2>/dev/null; then
+                /bin/rm -rf -- "$STAGING"
+                exit 1
+            fi
             BACKUP="${TARGET_APP}.previous.$$"
             if ! /bin/mv -f "$TARGET_APP" "$BACKUP"; then
                 /usr/bin/open -n "$TARGET_APP"
@@ -634,10 +651,15 @@ final class UpdaterManager: NSObject, ObservableObject {
 
         // Keep the DMG in ~/Downloads permanently; only pick a unique name
         // when a file with the same name already exists.
+        let safeTag = update.release.tagName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "..", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tagSegment = safeTag.isEmpty ? "latest" : safeTag
         var destination = downloadsDirectory
-            .appendingPathComponent("CellDock-\(update.release.tagName)-universal.dmg")
+            .appendingPathComponent("CellDock-\(tagSegment)-universal.dmg")
         if FileManager.default.fileExists(atPath: destination.path) {
-            let base = "CellDock-\(update.release.tagName)-universal"
+            let base = "CellDock-\(tagSegment)-universal"
             var counter = 2
             while FileManager.default.fileExists(atPath: destination.path) {
                 destination = downloadsDirectory
@@ -655,16 +677,18 @@ final class UpdaterManager: NSObject, ObservableObject {
                     }
                 }
             }
+            defer { try? FileManager.default.removeItem(at: downloaded) }
             if let sumsAsset = update.release.assets.first(where: { $0.name == "SHA256SUMS.txt" }) {
                 let sumsURL = try await downloadAsset(sumsAsset, token: token)
                 defer { try? FileManager.default.removeItem(at: sumsURL) }
                 let sumsText = String(data: try Data(contentsOf: sumsURL), encoding: .utf8) ?? ""
-                if let expected = CellDockReleaseComparison.parseSHA256(forAsset: dmgAsset.name, in: sumsText) {
-                    try CellDockReleaseComparison.verifySHA256(
-                        data: Data(contentsOf: downloaded),
-                        expectedHex: expected
-                    )
+                guard let expected = CellDockReleaseComparison.parseSHA256(forAsset: dmgAsset.name, in: sumsText) else {
+                    throw CellDockUpdateVerificationError.invalidSHA256Format
                 }
+                try CellDockReleaseComparison.verifySHA256(
+                    data: Data(contentsOf: downloaded),
+                    expectedHex: expected
+                )
             }
             try FileManager.default.moveItem(at: downloaded, to: destination)
             phase = .downloadedDMG(destination)

@@ -2063,10 +2063,22 @@ do {
         "same semver + missing remote build returns false"
     )
     check(
-        CellDockReleaseComparison.isReleaseNewer(
-            remoteVersion: "weird-tag", remoteBuild: nil, localVersion: "0.3.5", localBuild: nil
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "weird-tag", remoteBuild: 999, localVersion: "0.3.5", localBuild: 134
         ),
-        "unparseable versions with differing strings count as newer"
+        "unparseable different string never counts as newer"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "", remoteBuild: 999, localVersion: "0.3.5", localBuild: 134
+        ),
+        "empty remote version never counts as newer"
+    )
+    check(
+        CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "weird-tag", remoteBuild: 2, localVersion: "weird-tag", localBuild: 1
+        ),
+        "unparseable matching strings compare build number"
     )
     check(
         !CellDockReleaseComparison.isReleaseNewer(
