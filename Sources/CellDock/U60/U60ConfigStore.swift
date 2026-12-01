@@ -117,24 +117,37 @@ enum U60Keychain {
     static let account = "zte-agent-password"
     static let passwordEnvironmentKey = "CELLDOCK_U60_PASSWORD"
 
-    /// Keychain value if present, else read-only `CELLDOCK_U60_PASSWORD`
+    /// In-memory cache for the Keychain read: `ensureClient()` calls
+    /// `loadPassword()` on every poll and `SecItemCopyMatching` is far too
+    /// expensive per cycle. `savePassword`/`deletePassword` update the cache
+    /// under `cacheLock` so edits stay visible immediately without a re-query.
+    private static let cacheLock = NSLock()
+    private static var didLoadKeychainPassword = false
+    private static var cachedKeychainPassword: String?
+
+    /// Cached Keychain value if present, else read-only `CELLDOCK_U60_PASSWORD`
     /// fallback. Never written back to logs, `UserDefaults`, or disk.
     static func loadPassword() -> String {
+        loadPassword(environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// Test seam: prefers cached Keychain lookup, falling back to
+    /// `environment[passwordEnvironmentKey]` when Keychain is empty/absent.
+    static func loadPassword(environment: [String: String]) -> String {
         if let keychain = readKeychainPassword(), !keychain.isEmpty {
             return keychain
         }
-        let env = ProcessInfo.processInfo.environment[passwordEnvironmentKey] ?? ""
-        return env
+        return environment[passwordEnvironmentKey] ?? ""
     }
 
     /// Empty string deletes the Keychain item; non-empty add/update.
     /// Never persisted to `UserDefaults`.
     static func savePassword(_ password: String) {
-        let trimmedQuery = baseQuery()
         if password.isEmpty {
-            SecItemDelete(trimmedQuery as CFDictionary)
+            deletePassword()
             return
         }
+        let trimmedQuery = baseQuery()
         let data = Data(password.utf8)
         let attributes: [String: Any] = [kSecValueData as String: data]
         let status = SecItemUpdate(trimmedQuery as CFDictionary, attributes as CFDictionary)
@@ -143,6 +156,20 @@ enum U60Keychain {
             addQuery[kSecValueData as String] = data
             SecItemAdd(addQuery as CFDictionary, nil)
         }
+        cacheLock.lock()
+        cachedKeychainPassword = password
+        didLoadKeychainPassword = true
+        cacheLock.unlock()
+    }
+
+    /// Deletes the Keychain item and clears the cached password so the next
+    /// read observes the deletion without hitting `SecItemCopyMatching`.
+    static func deletePassword() {
+        SecItemDelete(baseQuery() as CFDictionary)
+        cacheLock.lock()
+        cachedKeychainPassword = nil
+        didLoadKeychainPassword = true
+        cacheLock.unlock()
     }
 
     static func hasPassword() -> Bool {
@@ -158,16 +185,26 @@ enum U60Keychain {
     }
 
     private static func readKeychainPassword() -> String? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if didLoadKeychainPassword {
+            return cachedKeychainPassword
+        }
         var query = baseQuery()
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let password = String(data: data, encoding: .utf8) else {
-            return nil
+        let password: String?
+        if status == errSecSuccess,
+           let data = item as? Data,
+           let value = String(data: data, encoding: .utf8) {
+            password = value
+        } else {
+            password = nil
         }
+        cachedKeychainPassword = password
+        didLoadKeychainPassword = true
         return password
     }
 }
@@ -250,8 +287,8 @@ final class U60ConfigStore: ObservableObject {
         persist(updated)
     }
 
-    /// `loadPassword()` prefers Keychain, read-only `CELLDOCK_U60_PASSWORD`
-    /// fallback. Never logged.
+    /// `loadPassword()` prefers cached Keychain lookup, with read-only
+    /// `CELLDOCK_U60_PASSWORD` fallback. Never logged.
     func loadPassword() -> String {
         U60Keychain.loadPassword()
     }

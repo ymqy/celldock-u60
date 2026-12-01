@@ -219,6 +219,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
     /// Supplies the user's current data-network mode for `.u60Wireless` so
     /// `makeStatus` can reflect it without an `AppState` back-reference.
     var currentModeProvider: (() -> CellularNetworkMode)?
+    /// Whether the UI consuming these callbacks is currently visible/active.
+    /// Wired by `AppState`; `nil` (tests, no wiring) is treated as active so
+    /// publish cadence and poll intervals keep the foreground behavior.
+    var isUIActiveProvider: (() -> Bool)?
 
     /// Test seam: URLSession configuration injected into the internally built
     /// `U60APIClient` (production leaves this nil → ephemeral configuration).
@@ -238,6 +242,25 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private var pollSleepTask: Task<Void, Never>?
     private var started = false
     private var lastBaseURL: URL?
+
+    /// 5s-TTL cache for `U60NetworkBridge.resolveLocalInterface(endpointURL:)`
+    /// (walks system configuration; too expensive to run every poll).
+    private var cachedLocalInterface: (baseURL: URL, snapshot: U60LocalInterfaceSnapshot, timestamp: Date)?
+
+    // Last-published values for publish deduplication (see the `publish*`
+    // helpers). The `hasPublished*` flags distinguish "never published" from
+    // a legitimately published `nil`.
+    private var lastPublishedSnapshot: ModemSnapshot?
+    private var lastPublishedCallSnapshot: CallSnapshot?
+    private var hasPublishedRadioNetSelect = false
+    private var lastPublishedRadioNetSelect: String?
+    private var hasPublishedLastError = false
+    private var lastPublishedLastError: String?
+    private var lastPublishedNetworkStatus: CellularNetworkStatus?
+    private var hasPublishedRouterThroughput = false
+    private var lastPublishedRouterThroughput: NetworkThroughput?
+    private var hasPublishedRouterWANUp = false
+    private var lastPublishedRouterWANUp: Bool?
 
     private var lastCallActivityAt: Date = .distantPast
     private var lastSMSSyncAt: Date = .distantPast
@@ -294,12 +317,24 @@ final class U60ModemSession: CellularModemSessionProtocol {
         started = false
         pollTask?.cancel()
         pollTask = nil
+        resetPublishedCaches()
         audioTransport.stop { }
         Task { [weak self] in await self?.stopAudioBridgeQuietly() }
         publishCall(idle: true)
         onNetworkStatus?(CellularNetworkStatus())
         onRouterThroughput?(nil)
         onRouterWANUp?(nil)
+    }
+
+    /// Configuration or password changed: drop the interface cache and the
+    /// publish dedup caches, rebuild the client, and wake the poll loop so
+    /// the next cycle republishes every callback with fresh values.
+    func reconfigure() {
+        resetPublishedCaches()
+        rebuildClient()
+        if started {
+            wakePollLoop()
+        }
     }
 
     // Protocol requirement: nonisolated, hops to the main actor for state.
@@ -393,7 +428,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            let interval = inFastPollWindow ? 0.25 : 0.45
+            // Fast window during/just after calls; foreground cadence while
+            // any consuming UI is visible (or unwired, e.g. tests); a slow
+            // 1.5s idle poll only when explicitly backgrounded with no call.
+            let interval: TimeInterval
+            if inFastPollWindow {
+                interval = 0.25
+            } else if isUIActiveProvider?() ?? true {
+                interval = 0.45
+            } else {
+                interval = 1.5
+            }
             let smsInterval = 6.0
             let forceSMS = Date().timeIntervalSince(lastSMSSyncAt) >= smsInterval
             await pollOnce(forceSMS: forceSMS)
@@ -459,6 +504,20 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     // MARK: cell hub handling
 
+    /// `U60NetworkBridge.resolveLocalInterface(endpointURL:)` with a 5s TTL:
+    /// the local route/interface snapshot cannot meaningfully change between
+    /// two consecutive polls.
+    private func resolvedLocalInterface(for baseURL: URL) -> U60LocalInterfaceSnapshot {
+        if let cached = cachedLocalInterface,
+           cached.baseURL == baseURL,
+           Date().timeIntervalSince(cached.timestamp) < 5.0 {
+            return cached.snapshot
+        }
+        let snapshot = U60NetworkBridge.resolveLocalInterface(endpointURL: baseURL)
+        cachedLocalInterface = (baseURL: baseURL, snapshot: snapshot, timestamp: Date())
+        return snapshot
+    }
+
     private func handleCellHub(_ payload: U60CellHubPayload, baseURL: URL) {
         let config = configStore.config
         let snapshot = U60SnapshotMapper.makeModemSnapshot(from: payload, baseURL: baseURL, config: config)
@@ -474,16 +533,22 @@ final class U60ModemSession: CellularModemSessionProtocol {
             U60NetworkBridge.makeStatus(
                 mode: mode,
                 wan: payload.wan,
-                localInterface: U60NetworkBridge.resolveLocalInterface(endpointURL: baseURL)
+                localInterface: resolvedLocalInterface(for: baseURL)
             )
         )
-        if let rx = payload.wan?.rx_speed, let tx = payload.wan?.tx_speed {
-            publishRouterThroughput(NetworkThroughput(
-                downloadBytesPerSecond: max(0, rx),
-                uploadBytesPerSecond: max(0, tx)
-            ))
-        } else {
-            publishRouterThroughput(nil)
+        // The menu bar network speed uses `NetworkInterfaceCounterReader`
+        // (BSD counters), not `u60RouterThroughput`, so the fluctuating
+        // zte-agent throughput only matters while a consuming UI is visible.
+        let isUIActive = isUIActiveProvider?() ?? true
+        if isUIActive {
+            if let rx = payload.wan?.rx_speed, let tx = payload.wan?.tx_speed {
+                publishRouterThroughput(NetworkThroughput(
+                    downloadBytesPerSecond: max(0, rx),
+                    uploadBytesPerSecond: max(0, tx)
+                ))
+            } else {
+                publishRouterThroughput(nil)
+            }
         }
 
         // Calls.
@@ -677,8 +742,31 @@ final class U60ModemSession: CellularModemSessionProtocol {
     }
 
     // MARK: publishing
+    //
+    // Every `publish*` helper skips the `.main` dispatch when the value is
+    // identical to the last published one: the 0.25–1.5s poll loop would
+    // otherwise flood the main queue with unchanged payloads.
+    // `resetPublishedCaches()` forces the next publish through after
+    // lifecycle or configuration changes.
+
+    private func resetPublishedCaches() {
+        lastPublishedSnapshot = nil
+        lastPublishedCallSnapshot = nil
+        hasPublishedRadioNetSelect = false
+        lastPublishedRadioNetSelect = nil
+        hasPublishedLastError = false
+        lastPublishedLastError = nil
+        lastPublishedNetworkStatus = nil
+        hasPublishedRouterThroughput = false
+        lastPublishedRouterThroughput = nil
+        hasPublishedRouterWANUp = false
+        lastPublishedRouterWANUp = nil
+        cachedLocalInterface = nil
+    }
 
     private func publishSnapshot(_ snapshot: ModemSnapshot) {
+        if snapshot == lastPublishedSnapshot { return }
+        lastPublishedSnapshot = snapshot
         let callback = onSnapshot
         DispatchQueue.main.async { callback?(snapshot) }
     }
@@ -689,6 +777,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
     }
 
     private func publishCallSnapshot(_ snapshot: CallSnapshot) {
+        if snapshot == lastPublishedCallSnapshot { return }
+        lastPublishedCallSnapshot = snapshot
         let callback = onCallSnapshot
         DispatchQueue.main.async { callback?(snapshot) }
     }
@@ -699,26 +789,40 @@ final class U60ModemSession: CellularModemSessionProtocol {
     }
 
     private func publishRadioNetSelect(_ value: String?) {
+        if hasPublishedRadioNetSelect, value == lastPublishedRadioNetSelect { return }
+        hasPublishedRadioNetSelect = true
+        lastPublishedRadioNetSelect = value
         let callback = onRadioNetSelect
         DispatchQueue.main.async { callback?(value) }
     }
 
     private func publishLastError(_ message: String?) {
+        if hasPublishedLastError, message == lastPublishedLastError { return }
+        hasPublishedLastError = true
+        lastPublishedLastError = message
         let callback = onLastError
         DispatchQueue.main.async { callback?(message) }
     }
 
     private func publishNetworkStatus(_ status: CellularNetworkStatus) {
+        if status == lastPublishedNetworkStatus { return }
+        lastPublishedNetworkStatus = status
         let callback = onNetworkStatus
         DispatchQueue.main.async { callback?(status) }
     }
 
     private func publishRouterThroughput(_ throughput: NetworkThroughput?) {
+        if hasPublishedRouterThroughput, throughput == lastPublishedRouterThroughput { return }
+        hasPublishedRouterThroughput = true
+        lastPublishedRouterThroughput = throughput
         let callback = onRouterThroughput
         DispatchQueue.main.async { callback?(throughput) }
     }
 
     private func publishRouterWANUp(_ isUp: Bool?) {
+        if hasPublishedRouterWANUp, isUp == lastPublishedRouterWANUp { return }
+        hasPublishedRouterWANUp = true
+        lastPublishedRouterWANUp = isUp
         let callback = onRouterWANUp
         DispatchQueue.main.async { callback?(isUp) }
     }
@@ -1038,10 +1142,15 @@ final class U60ModemSession: CellularModemSessionProtocol {
             guard let client = self?.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
+            // The net-select change can flip the router interface; never let
+            // a pre-change 5s-TTL snapshot survive the switch.
+            self?.cachedLocalInterface = nil
             do {
                 try await client.setNetworkMode(netSelect)
+                self?.cachedLocalInterface = nil
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
+                self?.cachedLocalInterface = nil
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
