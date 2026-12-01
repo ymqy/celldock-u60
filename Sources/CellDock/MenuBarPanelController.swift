@@ -256,6 +256,10 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     private var lastWidthMode: WidthMode?
     private var lastStatusDescription: String?
     private var isStatusItemRefreshScheduled = false
+    /// Timestamp of the most recent outside-click dismissal; `togglePanel`
+    /// ignores a button action that lands right after one so "click to close"
+    /// cannot immediately reopen the panel on mouse-up.
+    private var lastOutsideDismissAt: CFTimeInterval = 0
 
     private var isPanelVisible: Bool {
         guard let panel else { return false }
@@ -300,6 +304,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             if self.eventBelongsToPanel(event) || self.eventTargetsStatusItem(event) {
                 return event
             }
+            self.lastOutsideDismissAt = CACurrentMediaTime()
             self.closePanel()
             return event
         }
@@ -388,6 +393,10 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         item.button?.image = nil
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
+        // Fire open *and* close on mouse-down, matching native macOS menu
+        // bar items; otherwise the outside-click monitors close the panel on
+        // mouse-down and the button's mouse-up action reopens it.
+        item.button?.sendAction(on: [.leftMouseDown])
         statusItem = item
         lastWidthMode = .singleIcon
         if let button = item.button {
@@ -681,7 +690,16 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func togglePanel() {
-        isPanelVisible ? closePanel() : showPanel()
+        if isPanelVisible {
+            closePanel()
+            return
+        }
+        // An outside-click dismissal just closed the panel; the status item's
+        // own mouse-up action must not immediately reopen it.
+        if CACurrentMediaTime() - lastOutsideDismissAt < 0.2 {
+            return
+        }
+        showPanel()
     }
 
     private func showPanel() {
@@ -721,6 +739,11 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                 Task { @MainActor in
                     guard let self, self.isPanelVisible, let panel = self.panel else { return }
                     if panel.frame.contains(NSEvent.mouseLocation) { return }
+                    // Clicks on the menu-bar item itself belong to the button's
+                    // toggle action; closing here too would make the click
+                    // close-then-reopen instead of a crisp toggle.
+                    if self.statusItemScreenHitRect()?.contains(NSEvent.mouseLocation) == true { return }
+                    self.lastOutsideDismissAt = CACurrentMediaTime()
                     self.closePanel()
                 }
             }
@@ -751,13 +774,39 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func eventTargetsStatusItem(_ event: NSEvent) -> Bool {
+    /// Screen-space rect that counts as "the status item" for hit-testing.
+    /// macOS hosts the button inside a full-height `NSStatusBarWindow` (~37pt
+    /// on notched displays) while `button.bounds` is only ~22pt tall, so
+    /// clicks near the top/bottom edge of the menu-bar item must be measured
+    /// against the union of the button frame and its window, slightly padded.
+    private func statusItemScreenHitRect() -> NSRect? {
         guard let button = statusItem?.button,
-              event.window === button.window else {
-            return false
+              let buttonWindow = button.window else {
+            return nil
         }
-        let location = button.convert(event.locationInWindow, from: nil)
-        return button.bounds.contains(location)
+        let buttonRectInWindow = button.convert(button.bounds, to: nil)
+        let convertedButtonFrame = buttonWindow.convertToScreen(buttonRectInWindow)
+        let baseRect: NSRect
+        if convertedButtonFrame.width > 0, convertedButtonFrame.height > 0,
+           buttonWindow.frame.width > 0, buttonWindow.frame.height > 0 {
+            baseRect = buttonWindow.frame.union(convertedButtonFrame)
+        } else if convertedButtonFrame.width > 0, convertedButtonFrame.height > 0 {
+            baseRect = convertedButtonFrame
+        } else {
+            baseRect = buttonWindow.frame
+        }
+        guard baseRect.width > 0, baseRect.height > 0 else { return nil }
+        return baseRect.insetBy(dx: -2, dy: -4)
+    }
+
+    private func eventTargetsStatusItem(_ event: NSEvent) -> Bool {
+        if let buttonWindow = statusItem?.button?.window, event.window === buttonWindow {
+            return true
+        }
+        if let hitRect = statusItemScreenHitRect(), hitRect.contains(NSEvent.mouseLocation) {
+            return true
+        }
+        return false
     }
 
     private func eventBelongsToPanel(_ event: NSEvent) -> Bool {
