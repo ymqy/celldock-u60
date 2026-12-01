@@ -298,6 +298,17 @@ final class AppState: ObservableObject {
         ) {
             primaryDataModuleID = CellularModuleID(rawValue: storedModuleID)
         }
+        // The updater asks the app to bring the settings window forward when
+        // a check is requested from a menu or button outside settings.
+        NotificationCenter.default.addObserver(
+            forName: .cellDockOpenSoftwareUpdateSettings,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.showStandaloneSettings()
+            }
+        }
     }
 
     var unreadCount: Int {

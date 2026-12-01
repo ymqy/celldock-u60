@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - tiny test harness
@@ -1857,6 +1858,344 @@ do {
         U60MockURLProtocol.clearHandler()
         defaults.removePersistentDomain(forName: suiteName)
     }
+}
+
+// MARK: - GitHub Releases update core
+
+func expectVerificationError(
+    _ action: () throws -> Void,
+    _ expected: CellDockUpdateVerificationError,
+    _ message: String,
+    file: String = #file,
+    line: Int = #line
+) {
+    do {
+        try action()
+        check(false, "\(message): expected throw \(expected)", file: file, line: line)
+    } catch let error as CellDockUpdateVerificationError {
+        checkEqual(error, expected, message, file: file, line: line)
+    } catch {
+        check(false, "\(message): unexpected error \(error)", file: file, line: line)
+    }
+}
+
+do {
+    // Semantic version parsing.
+    check(CellDockSemanticVersion(raw: "1.2.3") != nil, "parses 1.2.3")
+    checkEqual(
+        CellDockSemanticVersion(raw: "v1.2.3") ?? CellDockSemanticVersion(raw: "0")!,
+        CellDockSemanticVersion(raw: "1.2.3") ?? CellDockSemanticVersion(raw: "0")!,
+        "leading v is stripped"
+    )
+    checkEqual(
+        CellDockSemanticVersion(raw: "V1.2.3") ?? CellDockSemanticVersion(raw: "0")!,
+        CellDockSemanticVersion(raw: "1.2.3") ?? CellDockSemanticVersion(raw: "0")!,
+        "leading V is stripped"
+    )
+    checkEqual(
+        CellDockSemanticVersion(raw: "1.2.3+build.9") ?? CellDockSemanticVersion(raw: "0")!,
+        CellDockSemanticVersion(raw: "1.2.3") ?? CellDockSemanticVersion(raw: "0")!,
+        "+build suffix is stripped"
+    )
+    checkEqual(
+        CellDockSemanticVersion(raw: "1.2") ?? CellDockSemanticVersion(raw: "0")!,
+        CellDockSemanticVersion(raw: "1.2.0") ?? CellDockSemanticVersion(raw: "0")!,
+        "missing patch defaults to 0"
+    )
+    check(CellDockSemanticVersion(raw: "0") != nil, "single component parses")
+    check(CellDockSemanticVersion(raw: "abc") == nil, "rejects non-numeric core")
+    check(CellDockSemanticVersion(raw: "") == nil, "rejects empty string")
+    check(CellDockSemanticVersion(raw: "1.2.3-") == nil, "rejects empty prerelease")
+    check(CellDockSemanticVersion(raw: "1.2.3-alpha..1") == nil, "rejects empty prerelease identifier")
+    check(CellDockSemanticVersion(raw: "1.2.3.4") == nil, "rejects four core components")
+    check(CellDockSemanticVersion(raw: "-1.0.0") == nil, "rejects leading dash")
+    checkEqual(
+        CellDockSemanticVersion(raw: "v1.2.3-beta.2+exp.sha.5114f85")?.description ?? "?",
+        "1.2.3-beta.2",
+        "description round-trips the normalized version"
+    )
+
+    // Semantic version ordering.
+    check(
+        CellDockSemanticVersion(raw: "1.2.3")! < CellDockSemanticVersion(raw: "1.10.0")!,
+        "numeric core comparison (1.2.3 < 1.10.0)"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.99.99")! < CellDockSemanticVersion(raw: "2.0.0")!,
+        "major outranks minor (1.99.99 < 2.0.0)"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-alpha")! < CellDockSemanticVersion(raw: "1.0.0")!,
+        "prerelease ranks below stable"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0")! > CellDockSemanticVersion(raw: "1.0.0-rc.1")!,
+        "stable ranks above prerelease"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-alpha")! < CellDockSemanticVersion(raw: "1.0.0-beta")!,
+        "prerelease lexicographic ordering"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-alpha.1")! < CellDockSemanticVersion(raw: "1.0.0-alpha.2")!,
+        "prerelease numeric identifier ordering"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-alpha.9")! < CellDockSemanticVersion(raw: "1.0.0-alpha.10")!,
+        "prerelease identifiers compare numerically (9 < 10)"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-1")! < CellDockSemanticVersion(raw: "1.0.0-alpha")!,
+        "numeric identifiers rank below alphanumeric identifiers"
+    )
+    check(
+        CellDockSemanticVersion(raw: "1.0.0-alpha")! < CellDockSemanticVersion(raw: "1.0.0-alpha.1")!,
+        "larger prerelease field set outranks its prefix"
+    )
+}
+
+do {
+    // isReleaseNewer.
+    check(
+        CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.4.0", remoteBuild: nil, localVersion: "0.3.5", localBuild: 134
+        ),
+        "higher remote semver wins"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.3.4", remoteBuild: 999, localVersion: "0.3.5", localBuild: 134
+        ),
+        "lower remote semver loses even with a higher build"
+    )
+    check(
+        CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.3.5", remoteBuild: 201, localVersion: "0.3.5", localBuild: 134
+        ),
+        "same semver + higher build wins"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.3.5", remoteBuild: 134, localVersion: "0.3.5", localBuild: 134
+        ),
+        "same semver + equal build returns false"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.3.5", remoteBuild: 100, localVersion: "0.3.5", localBuild: 134
+        ),
+        "same semver + lower build returns false"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "v0.3.5", remoteBuild: nil, localVersion: "0.3.5", localBuild: 134
+        ),
+        "same semver + missing remote build returns false"
+    )
+    check(
+        CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "weird-tag", remoteBuild: nil, localVersion: "0.3.5", localBuild: nil
+        ),
+        "unparseable versions with differing strings count as newer"
+    )
+    check(
+        !CellDockReleaseComparison.isReleaseNewer(
+            remoteVersion: "weird-tag", remoteBuild: nil, localVersion: "weird-tag", localBuild: nil
+        ),
+        "unparseable identical versions return false"
+    )
+}
+
+do {
+    // parseSHA256 & verifySHA256.
+    let zipDigest = String(repeating: "a", count: 64)
+    let dmgDigest = String(repeating: "b", count: 64)
+    let sumsText = """
+    \(zipDigest)  CellDock-macOS-universal.zip
+    \(dmgDigest) *CellDock-macOS-universal.dmg
+    deadbeef  broken-line.txt
+    """
+    checkEqual(
+        CellDockReleaseComparison.parseSHA256(
+            forAsset: "CellDock-macOS-universal.zip", in: sumsText
+        ) ?? "?",
+        zipDigest,
+        "parses digest by exact filename"
+    )
+    checkEqual(
+        CellDockReleaseComparison.parseSHA256(
+            forAsset: "nested/dir/CellDock-macOS-universal.dmg", in: sumsText
+        ) ?? "?",
+        dmgDigest,
+        "matches by last path component and star-prefixed name"
+    )
+    check(
+        CellDockReleaseComparison.parseSHA256(forAsset: "missing.zip", in: sumsText) == nil,
+        "missing asset returns nil"
+    )
+
+    let payload = Data("abc".utf8)
+    checkEqual(
+        CellDockReleaseComparison.sha256Hex(for: payload),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256Hex matches the known digest of \"abc\""
+    )
+    do {
+        try CellDockReleaseComparison.verifySHA256(
+            data: payload,
+            expectedHex: "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        )
+        check(true, "verifySHA256 accepts the uppercase digest")
+    } catch {
+        check(false, "verifySHA256 uppercase digest threw: \(error)")
+    }
+    expectVerificationError(
+        { try CellDockReleaseComparison.verifySHA256(data: payload, expectedHex: zipDigest) },
+        .sha256Mismatch(expected: zipDigest, actual: CellDockReleaseComparison.sha256Hex(for: payload)),
+        "verifySHA256 reports a mismatch"
+    )
+    expectVerificationError(
+        { try CellDockReleaseComparison.verifySHA256(data: payload, expectedHex: "nothex") },
+        .invalidSHA256Format,
+        "verifySHA256 rejects non-hex digests"
+    )
+}
+
+do {
+    // verifyEd25519 round trip with a fresh in-memory key.
+    let privateKey = Curve25519.Signing.PrivateKey()
+    let otherPrivateKey = Curve25519.Signing.PrivateKey()
+    let message = Data("celldock update payload".utf8)
+    let signature = try privateKey.signature(for: message)
+    let signatureBase64 = signature.base64EncodedString()
+    let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+    let otherPublicKeyBase64 = otherPrivateKey.publicKey.rawRepresentation.base64EncodedString()
+    checkEqual(privateKey.publicKey.rawRepresentation.count, 32, "raw public key is 32 bytes")
+
+    do {
+        try CellDockReleaseComparison.verifyEd25519(
+            data: message,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64
+        )
+        check(true, "valid Ed25519 signature verifies")
+    } catch {
+        check(false, "valid Ed25519 signature threw: \(error)")
+    }
+
+    var tampered = message
+    tampered[0] ^= 0x01
+    expectVerificationError(
+        {
+            try CellDockReleaseComparison.verifyEd25519(
+                data: tampered,
+                signatureBase64: signatureBase64,
+                publicKeyBase64: publicKeyBase64
+            )
+        },
+        .ed25519VerificationFailed,
+        "one tampered byte fails verification"
+    )
+    expectVerificationError(
+        {
+            try CellDockReleaseComparison.verifyEd25519(
+                data: message,
+                signatureBase64: signatureBase64,
+                publicKeyBase64: otherPublicKeyBase64
+            )
+        },
+        .ed25519VerificationFailed,
+        "wrong public key fails verification"
+    )
+    expectVerificationError(
+        {
+            try CellDockReleaseComparison.verifyEd25519(
+                data: message,
+                signatureBase64: signatureBase64,
+                publicKeyBase64: "AAAA"
+            )
+        },
+        .invalidPublicKey,
+        "public key with wrong length is rejected"
+    )
+    expectVerificationError(
+        {
+            try CellDockReleaseComparison.verifyEd25519(
+                data: message,
+                signatureBase64: "not-base64!!",
+                publicKeyBase64: publicKeyBase64
+            )
+        },
+        .invalidSignatureEncoding,
+        "malformed signature encoding is rejected"
+    )
+}
+
+do {
+    // GitHub release & manifest JSON decoding.
+    let releaseJSON = """
+    {
+      "tag_name": "v0.3.6",
+      "name": "v0.3.6",
+      "body": "## Changes\\n- fix",
+      "html_url": "https://github.com/ymqy/celldock-u60/releases/tag/v0.3.6",
+      "prerelease": false,
+      "draft": false,
+      "published_at": "2026-12-01T00:00:00Z",
+      "assets": [
+        {
+          "id": 1234,
+          "name": "CellDock-macOS-universal.zip",
+          "size": 456789,
+          "url": "https://api.github.com/repos/ymqy/celldock-u60/releases/assets/1234",
+          "browser_download_url": "https://github.com/ymqy/celldock-u60/releases/download/v0.3.6/CellDock-macOS-universal.zip"
+        }
+      ]
+    }
+    """
+    let release = try JSONDecoder().decode(CellDockGitHubRelease.self, from: Data(releaseJSON.utf8))
+    checkEqual(release.tagName, "v0.3.6", "tag_name decodes")
+    checkEqual(release.id, "v0.3.6", "computed id equals the tag name")
+    checkEqual(release.htmlUrl, "https://github.com/ymqy/celldock-u60/releases/tag/v0.3.6", "html_url decodes")
+    checkEqual(release.publishedAt ?? "", "2026-12-01T00:00:00Z", "published_at decodes")
+    checkEqual(release.prerelease, false, "prerelease decodes")
+    checkEqual(release.draft, false, "draft decodes")
+    checkEqual(release.assets.count, 1, "assets decode")
+    checkEqual(release.assets[0].id, 1234, "asset id decodes")
+    checkEqual(
+        release.assets[0].browserDownloadUrl,
+        "https://github.com/ymqy/celldock-u60/releases/download/v0.3.6/CellDock-macOS-universal.zip",
+        "browser_download_url decodes"
+    )
+
+    let listJSON = "[\(releaseJSON),\(releaseJSON)]"
+    let releases = try JSONDecoder().decode([CellDockGitHubRelease].self, from: Data(listJSON.utf8))
+    checkEqual(releases.count, 2, "release list decodes")
+
+    let manifestJSON = """
+    {
+      "version": "0.3.6",
+      "build": 201,
+      "tag": "v0.3.6",
+      "zipAsset": "CellDock-macOS-universal.zip",
+      "dmgAsset": "CellDock-macOS-universal.dmg",
+      "zipSHA256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "zipEd25519Signature": "AAAA"
+    }
+    """
+    let manifest = try JSONDecoder().decode(CellDockReleaseManifest.self, from: Data(manifestJSON.utf8))
+    checkEqual(manifest.version, "0.3.6", "manifest version decodes")
+    checkEqual(manifest.build, 201, "manifest build decodes")
+    checkEqual(manifest.tag, "v0.3.6", "manifest tag decodes")
+    checkEqual(manifest.zipAsset, "CellDock-macOS-universal.zip", "manifest zip asset decodes")
+    checkEqual(manifest.dmgAsset ?? "", "CellDock-macOS-universal.dmg", "manifest dmg asset decodes")
+    checkEqual(manifest.zipEd25519Signature, "AAAA", "manifest signature decodes")
+    let reencoded = try JSONEncoder().encode(manifest)
+    checkEqual(
+        try JSONDecoder().decode(CellDockReleaseManifest.self, from: reencoded),
+        manifest,
+        "manifest survives a JSON round trip"
+    )
 }
 
 // MARK: - summary

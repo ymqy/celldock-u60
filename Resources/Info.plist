@@ -44,8 +44,10 @@
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://celldock.app/stable/appcast.xml</string>
+	<string>https://github.com/ymqy/celldock-u60/releases</string>
 	<key>SUPublicEDKey</key>
-	<string>9H4Cz4KZOY3eW5N8P14C7K9gJU9yW2W/FSyzUtuWrow=</string>
+	<string>7Pb48WTnoGP0KZHsmg8gmryGyvBZdYX36ltMCC+bXtc=</string>
+	<key>CellDockGitHubRepository</key>
+	<string>ymqy/celldock-u60</string>
 </dict>
 </plist>

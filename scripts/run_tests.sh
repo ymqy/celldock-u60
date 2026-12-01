@@ -261,6 +261,7 @@ swiftc \
   "$ROOT/Sources/CellDock/SMSVerificationCode.swift" \
   "$ROOT/Sources/CellDock/SMSPDUDecoder.swift" \
   "$ROOT/Sources/CellDock/EUICCModels.swift" \
+  "$ROOT/Sources/CellDock/GitHubReleaseUpdateCore.swift" \
   "$ROOT/Sources/CellDock/U60/U60ConfigStore.swift" \
   "$ROOT/Sources/CellDock/U60/U60APIClient.swift" \
   "$ROOT/Sources/CellDock/U60/U60NetworkBridge.swift" \

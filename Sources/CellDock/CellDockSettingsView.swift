@@ -56,6 +56,8 @@ struct CellDockSettingsView: View {
     @AppStorage("CallRecordingConsentAcknowledged.v1") private var recordingConsent = false
     @State private var selectedCategory: Category = .general
     @State private var didResolveInitialCategory = false
+    @State private var githubTokenInput = ""
+    @State private var isEditingGitHubToken = false
     @State private var isConfirmingVerificationAutoDelete = false
     @State private var isConfirmingAutomaticRecording = false
     @State private var microphoneAuthorizationStatus =
@@ -91,6 +93,12 @@ struct CellDockSettingsView: View {
         }
         .onChange(of: focusFirstItemRequest) { _, requested in
             if requested { handleFocusFirstItemRequest() }
+        }
+        .onChange(of: updaterManager.pendingOpenSoftwareUpdateSettings) { _, pending in
+            guard pending else { return }
+            didResolveInitialCategory = true
+            selectedCategory = .updates
+            updaterManager.pendingOpenSoftwareUpdateSettings = false
         }
         .onReceive(NotificationCenter.default.publisher(
             for: NSApplication.didBecomeActiveNotification
@@ -261,6 +269,12 @@ struct CellDockSettingsView: View {
 
     private func resolveInitialSettingsCategoryIfNeeded() {
         guard !didResolveInitialCategory else { return }
+        if updaterManager.pendingOpenSoftwareUpdateSettings {
+            selectedCategory = .updates
+            updaterManager.pendingOpenSoftwareUpdateSettings = false
+            didResolveInitialCategory = true
+            return
+        }
         selectedCategory = (appState.u60ConfigStore.config.isEnabled && !appState.u60ConfigStore.hasPassword)
             ? .communications
             : .general
@@ -485,7 +499,7 @@ struct CellDockSettingsView: View {
 
                     settingRow(
                         title: L10n.tr("立即检查"),
-                        detail: L10n.tr("从 CellDock 官方服务器检查并验证更新")
+                        detail: L10n.tr("从 GitHub Releases 检查、验证并安装更新")
                     ) {
                         Button("检查更新…") {
                             updaterManager.checkForUpdates()
@@ -494,8 +508,211 @@ struct CellDockSettingsView: View {
                         .disabled(!updaterManager.canCheckForUpdates)
                     }
                     .padding(16)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let lastCheckedAt = updaterManager.lastCheckedAt {
+                            Text(L10n.tr(
+                                "上次检查：%@",
+                                Self.lastCheckedFormatter.string(from: lastCheckedAt)
+                            ))
+                            .font(.appCaption)
+                            .foregroundStyle(.secondary)
+                        }
+                        updatePhaseCard
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
                 }
             }
+
+            settingsSection(title: L10n.tr("私有仓库认证")) {
+                VStack(spacing: 0) {
+                    settingRow(
+                        title: L10n.tr("GitHub 访问令牌"),
+                        detail: githubAuthDetail
+                    ) {
+                        HStack(spacing: 8) {
+                            if updaterManager.hasKeychainToken {
+                                Button(L10n.tr("清除")) {
+                                    updaterManager.clearKeychainToken()
+                                }
+                                .adaptiveGlassButton()
+                                .tint(.red)
+                            }
+                            Button(
+                                isEditingGitHubToken
+                                    ? L10n.tr("取消")
+                                    : (updaterManager.hasKeychainToken
+                                        ? L10n.tr("修改令牌")
+                                        : L10n.tr("配置令牌"))
+                            ) {
+                                isEditingGitHubToken.toggle()
+                                if !isEditingGitHubToken {
+                                    githubTokenInput = ""
+                                }
+                            }
+                            .adaptiveGlassButton()
+                        }
+                    }
+                    .padding(16)
+
+                    if isEditingGitHubToken {
+                        HStack(spacing: 10) {
+                            SecureField(L10n.tr("GitHub 访问令牌"), text: $githubTokenInput)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: 360)
+                            Button(L10n.tr("保存")) {
+                                updaterManager.saveKeychainToken(githubTokenInput)
+                                githubTokenInput = ""
+                                isEditingGitHubToken = false
+                            }
+                            .adaptiveGlassButton()
+                            .disabled(
+                                githubTokenInput
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty
+                            )
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 14)
+                    }
+                }
+            }
+        }
+    }
+
+    private static let lastCheckedFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private var githubAuthDetail: String {
+        switch updaterManager.authSource {
+        case .keychain: return L10n.tr("已使用钥匙串令牌")
+        case .environment: return L10n.tr("已检测到环境变量令牌")
+        case .ghCLI: return L10n.tr("已自动复用本机 GitHub CLI 登录态")
+        case .none: return L10n.tr("未配置访问令牌（私有仓库检查更新需要）")
+        }
+    }
+
+    @ViewBuilder
+    private var updatePhaseCard: some View {
+        switch updaterManager.phase {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.tr("正在检查更新…"))
+                    .font(.appCaption)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .adaptiveGlassSurface(
+                cornerRadius: 10,
+                treatment: .clear,
+                tint: Color.accentColor.opacity(0.08)
+            )
+        case .upToDate:
+            inlineCallout(
+                L10n.tr("当前已是最新版本"),
+                systemImage: "checkmark.circle.fill",
+                color: .green
+            )
+        case .updateAvailable(let update):
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.tr("发现新版本"))
+                            .font(.appBodyStrong)
+                        Text(verbatim: update.resolvedBuild.map { build in
+                            L10n.tr("版本 %@（构建 %@）", update.resolvedVersion, String(build))
+                        } ?? update.resolvedVersion)
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let body = update.release.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !body.isEmpty {
+                    Text(verbatim: body)
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button(L10n.tr("立即更新并重启")) {
+                        Task { await updaterManager.downloadAndInstallUpdate() }
+                    }
+                    .adaptiveGlassButton()
+                    Button(L10n.tr("下载 DMG")) {
+                        Task { await updaterManager.downloadDMGToDownloads() }
+                    }
+                    .adaptiveGlassButton()
+                }
+            }
+            .padding(12)
+            .adaptiveGlassSurface(
+                cornerRadius: 10,
+                treatment: .clear,
+                tint: Color.accentColor.opacity(0.08)
+            )
+        case .downloading(let progress, let target):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("正在下载…"))
+                        .font(.appCaption)
+                    Text(verbatim: target)
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                ProgressView(value: min(max(progress, 0), 1))
+            }
+            .padding(12)
+            .adaptiveGlassSurface(
+                cornerRadius: 10,
+                treatment: .clear,
+                tint: Color.accentColor.opacity(0.08)
+            )
+        case .verifying:
+            inlineCallout(
+                L10n.tr("正在验证更新…"),
+                systemImage: "checkmark.seal.fill",
+                color: .blue
+            )
+        case .installing:
+            inlineCallout(
+                L10n.tr("正在安装更新…"),
+                systemImage: "arrow.triangle.2.circlepath",
+                color: .blue
+            )
+        case .downloadedDMG(let url):
+            HStack(spacing: 8) {
+                inlineCallout(
+                    L10n.tr("DMG 已下载到下载文件夹"),
+                    systemImage: "checkmark.circle.fill",
+                    color: .green
+                )
+                Button(L10n.tr("在访达中显示")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+                .adaptiveGlassButton()
+            }
+        case .error(let message):
+            inlineCallout(
+                message,
+                systemImage: "exclamationmark.triangle.fill",
+                color: .red
+            )
         }
     }
 

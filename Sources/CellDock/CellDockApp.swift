@@ -127,6 +127,8 @@ private struct CellDockCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             Button(L10n.tr("检查更新…")) {
+                updaterManager.pendingOpenSoftwareUpdateSettings = true
+                appState.showStandaloneSettings()
                 updaterManager.checkForUpdates()
             }
             .disabled(!updaterManager.canCheckForUpdates)
