@@ -297,6 +297,19 @@ final class U60ModemSession: CellularModemSessionProtocol {
     /// After a local answer, keep showing `.active` while the router's line
     /// state catches up from `incoming`/`waiting`.
     private var answeredGraceUntil: Date = .distantPast
+    /// In-flight `POST /api/voice/hangup`: a rapid redial awaits this task so
+    /// `ATD…;` never races the still-running `AT+CHUP` on the modem.
+    private var inFlightHangupTask: Task<Void, Never>?
+    /// Monotonic id for `inFlightHangupTask` so a newer hang-up is never
+    /// cleared by an older task's completion.
+    private var hangupSequence: UInt64 = 0
+    /// `POST /api/voice/dial` returned 200: the router accepted the call even
+    /// though its `calls` list has not surfaced it yet.
+    private var dialConfirmedOnRouter = false
+    /// `call_seq` observed right when the dial HTTP succeeded; a newer seq
+    /// with an empty `calls` list means the carrier already rejected/ended
+    /// the call, so the dialing grace window must disarm immediately.
+    private var postDialBaselineSeq: UInt64?
 
     init(configStore: U60ConfigStore) {
         self.configStore = configStore
@@ -317,6 +330,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
         started = false
         pollTask?.cancel()
         pollTask = nil
+        dialConfirmedOnRouter = false
+        postDialBaselineSeq = nil
         resetPublishedCaches()
         audioTransport.stop { }
         Task { [weak self] in await self?.stopAudioBridgeQuietly() }
@@ -347,6 +362,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.started = false
             self.pollTask?.cancel()
             self.pollTask = nil
+            self.dialConfirmedOnRouter = false
+            self.postDialBaselineSeq = nil
             self.onNetworkStatus?(CellularNetworkStatus())
             self.onRouterThroughput?(nil)
             self.onRouterWANUp?(nil)
@@ -579,15 +596,28 @@ final class U60ModemSession: CellularModemSessionProtocol {
         let sorted = calls.sorted { $0.index < $1.index }
         let activeCall = sorted.first { U60SnapshotMapper.makeCallPhase(from: $0.state) != .idle } ?? sorted.first
 
-        if activeCall == nil,
-           Date() < dialingGraceUntil,
-           currentCallPhase == .dialing || currentCallPhase == .alerting {
-            // The router has not registered our outgoing call yet; keep the
-            // optimistic dialing state instead of flickering back to idle.
-            return
-        }
-        if activeCall != nil {
+        if activeCall == nil {
+            if dialConfirmedOnRouter,
+               let baseline = postDialBaselineSeq,
+               let seq = payload.call_seq,
+               seq != baseline {
+                // The router bumped `call_seq` but shows no call: the carrier
+                // rejected/ended our just-accepted dial; drop the optimistic
+                // state now instead of stalling `.dialing` for the full window.
+                dialingGraceUntil = .distantPast
+            }
+            if Date() < dialingGraceUntil,
+               currentCallPhase == .dialing || currentCallPhase == .alerting {
+                // The router has not registered our outgoing call yet; keep the
+                // optimistic dialing state instead of flickering back to idle.
+                return
+            }
+            dialConfirmedOnRouter = false
+            postDialBaselineSeq = nil
+        } else {
             dialingGraceUntil = .distantPast
+            dialConfirmedOnRouter = false
+            postDialBaselineSeq = nil
         }
 
         let previousPhase = currentCallPhase
@@ -909,6 +939,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.hangupSuppressUntil = .distantPast
             self.hungUpIncomingCall = false
             self.answeredGraceUntil = .distantPast
+            self.dialConfirmedOnRouter = false
+            self.postDialBaselineSeq = nil
             self.dialingGraceUntil = Date().addingTimeInterval(6.0)
             self.lastCallActivityAt = Date()
             self.currentCallPhase = .dialing
@@ -917,12 +949,28 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.currentCallStartedAt = nil
             self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
             self.wakePollLoop()
+            // A still-in-flight hang-up must finish first: never let
+            // `ATD…;` race `AT+CHUP` on the modem.
+            if let pendingHangup = self.inFlightHangupTask {
+                await pendingHangup.value
+            }
+            guard self.callActionGeneration == generation else {
+                DispatchQueue.main.async { completion(.success(nil)) }
+                return
+            }
             do {
                 let result = try await client.dial(number: number)
                 guard self.callActionGeneration == generation else {
                     DispatchQueue.main.async { completion(.success(nil)) }
                     return
                 }
+                // The router accepted the dial: remember the pre-call `call_seq`
+                // so `updateCallState` can detect a fast carrier reject (a newer
+                // seq with an empty `calls` list) and clamp the optimistic
+                // `.dialing` window to well under the 6s fallback.
+                self.dialConfirmedOnRouter = true
+                self.postDialBaselineSeq = self.lastCallSeq
+                self.dialingGraceUntil = min(self.dialingGraceUntil, Date().addingTimeInterval(0.8))
                 self.audioDescriptor = result.descriptor
                 self.currentAudioBaseURL = result.baseURL
                 self.lastBaseURL = result.baseURL
@@ -935,6 +983,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
             } catch {
                 if self.callActionGeneration == generation {
                     self.dialingGraceUntil = .distantPast
+                    self.dialConfirmedOnRouter = false
+                    self.postDialBaselineSeq = nil
                     self.currentCallPhase = .idle
                     self.currentCallDirection = nil
                     self.currentCallNumber = nil
@@ -954,6 +1004,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
             }
             self.callActionGeneration &+= 1
             let generation = self.callActionGeneration
+            self.dialConfirmedOnRouter = false
+            self.postDialBaselineSeq = nil
             self.lastCallActivityAt = Date()
             // Flip locally to active immediately so the Answer button responds
             // with zero network wait; revert or reconcile on failure.
@@ -1018,25 +1070,43 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.hangupSuppressUntil = Date().addingTimeInterval(2.5)
             self.dialingGraceUntil = .distantPast
             self.answeredGraceUntil = .distantPast
+            self.dialConfirmedOnRouter = false
+            self.postDialBaselineSeq = nil
             self.currentCallPhase = .idle
             self.currentCallNumber = nil
             self.currentCallDirection = nil
             self.currentCallStartedAt = nil
             self.stopAudio(sendRemoteStop: false)
             self.wakePollLoop()
+            self.hangupSequence &+= 1
+            let hangupID = self.hangupSequence
             guard let client = self.ensureClient() else {
+                self.inFlightHangupTask = nil
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }
                 return
             }
-            do {
-                try await client.hangup()
-                DispatchQueue.main.async { completion(.success(nil)) }
-            } catch {
-                // Router hangup stops the bridge itself; if the HTTP call
-                // failed transiently, clean up remotely as best-effort.
-                await self.stopAudioBridgeQuietly()
-                DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
+            // Store the remote hang-up as an awaitable task *before* waiting
+            // on it, so an immediate redial can serialize behind it instead of
+            // firing `ATD…;` concurrently with `AT+CHUP`.
+            let task = Task { @MainActor [weak self] in
+                do {
+                    try await client.hangup()
+                    if let self, self.hangupSequence == hangupID {
+                        self.inFlightHangupTask = nil
+                    }
+                    DispatchQueue.main.async { completion(.success(nil)) }
+                } catch {
+                    // Router hangup stops the bridge itself; if the HTTP call
+                    // failed transiently, clean up remotely as best-effort.
+                    await self?.stopAudioBridgeQuietly()
+                    if let self, self.hangupSequence == hangupID {
+                        self.inFlightHangupTask = nil
+                    }
+                    DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
+                }
             }
+            self.inFlightHangupTask = task
+            await task.value
         }
     }
 

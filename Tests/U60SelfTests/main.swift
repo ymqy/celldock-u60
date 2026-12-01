@@ -1452,6 +1452,210 @@ do {
     U60MockURLProtocol.clearHandler()
 }
 
+// MARK: - Post-dial fast reject disarms dialingGraceUntil (U60ModemSession)
+
+final class U60FastRejectTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ended = false
+    /// Flipped once `/api/voice/dial` reached the mock: the carrier rejects
+    /// `10000` immediately, so every later poll reports a newer `call_seq`
+    /// with an empty `calls` list (no intermediate active entry is ever seen).
+    var ended: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _ended }
+        set { lock.lock(); _ended = newValue; lock.unlock() }
+    }
+}
+
+do {
+    let suiteName = "com.celldock.u60.fastreject.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    MainActor.assumeIsolated {
+        let store = U60ConfigStore(defaults: defaults, environment: ["CELLDOCK_U60_ENABLED": "1"])
+        var config = store.config
+        config.isEnabled = true
+        config.endpointMode = .custom
+        config.customBaseURL = "http://u60.mock.localhost:53114"
+        store.updateConfig(config)
+
+        let state = U60FastRejectTestState()
+        U60MockURLProtocol.setHandler { request in
+            switch request.url?.path {
+            case "/api/auth/login":
+                return (200, Data(#"{"ok":true,"data":{"token":"tok-fastreject"},"error":null}"#.utf8))
+            case "/api/voice/dial":
+                state.ended = true
+                return (200, Data(#"{"ok":true,"data":{"port":9091,"key":"00112233445566778899aabbccddeeff","codec":"U60A","sample_rate":8000,"frame_ms":20},"error":null}"#.utf8))
+            case "/api/voice/cell-hub":
+                if state.ended {
+                    return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[],"call_seq":11},"error":null}"#.utf8))
+                }
+                return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[],"call_seq":10},"error":null}"#.utf8))
+            default:
+                return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+            }
+        }
+
+        let session = U60ModemSession(configStore: store)
+        session.clientSessionConfigurationOverride = .u60Mock()
+        var snapshots: [CallSnapshot] = []
+        session.onCallSnapshot = { snapshots.append($0) }
+        session.start()
+
+        func pumpUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        // Baseline poll: `call_seq: 10` must be observed before the dial so
+        // the post-dial `call_seq: 11` counts as a router-side change.
+        pumpUntil { !snapshots.isEmpty }
+        check(!snapshots.isEmpty, "baseline idle poll processed before fast-reject dial")
+
+        var dialResult: ModemActionResult?
+        session.dial("10000") { dialResult = $0 }
+        pumpUntil { snapshots.contains { $0.phase == .dialing && $0.number == "10000" } }
+        check(
+            snapshots.contains { $0.phase == .dialing && $0.number == "10000" },
+            "optimistic .dialing published for 10000"
+        )
+        pumpUntil { dialResult != nil }
+        if case .failure(let message)? = dialResult {
+            check(false, "POST /api/voice/dial succeeds before the fast reject: \(message)")
+        } else {
+            check(dialResult != nil, "dial completion delivered before fast reject settles")
+        }
+
+        // The router now reports `call_seq: 11` with `calls: []`: the session
+        // must return to idle well inside the old 6s grace window.
+        pumpUntil(1.5) { snapshots.last?.phase == .idle }
+        checkEqual(
+            snapshots.last?.phase, .idle,
+            "fast carrier reject disarms dialingGraceUntil (<1.5s, not the full 6s)"
+        )
+        check(snapshots.last?.canDial == true, "canDial true again after fast reject")
+        check(snapshots.last?.hasCall == false, "hasCall false again after fast reject")
+
+        var shutdownDone = false
+        session.shutdown { _ in shutdownDone = true }
+        pumpUntil(5) { shutdownDone }
+        check(shutdownDone, "fast reject session shuts down")
+        U60MockURLProtocol.clearHandler()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
+// MARK: - Rapid hangUp -> immediate redial serialization (U60ModemSession)
+
+final class U60RedialTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _events: [String] = []
+    private var _postHangup = false
+
+    func record(_ event: String) {
+        lock.lock(); _events.append(event); lock.unlock()
+    }
+    var events: [String] {
+        lock.lock(); defer { lock.unlock() }; return _events
+    }
+    func enterPostHangup() {
+        lock.lock(); _postHangup = true; lock.unlock()
+    }
+    var postHangup: Bool {
+        lock.lock(); defer { lock.unlock() }; return _postHangup
+    }
+}
+
+do {
+    let suiteName = "com.celldock.u60.redial.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    MainActor.assumeIsolated {
+        let store = U60ConfigStore(defaults: defaults, environment: ["CELLDOCK_U60_ENABLED": "1"])
+        var config = store.config
+        config.isEnabled = true
+        config.endpointMode = .custom
+        config.customBaseURL = "http://u60.mock.localhost:53115"
+        store.updateConfig(config)
+
+        let state = U60RedialTestState()
+        U60MockURLProtocol.setHandler { request in
+            switch request.url?.path {
+            case "/api/auth/login":
+                return (200, Data(#"{"ok":true,"data":{"token":"tok-redial"},"error":null}"#.utf8))
+            case "/api/voice/hangup":
+                state.record("hangup_started")
+                state.enterPostHangup()
+                Thread.sleep(forTimeInterval: 0.2)
+                state.record("hangup_finished")
+                return (200, Data(#"{"ok":true,"data":{"status":"ok"},"error":null}"#.utf8))
+            case "/api/voice/dial":
+                state.record("dial_started")
+                return (200, Data(#"{"ok":true,"data":{"port":9091,"key":"00112233445566778899aabbccddeeff","codec":"U60A","sample_rate":8000,"frame_ms":20},"error":null}"#.utf8))
+            case "/api/voice/cell-hub":
+                if state.postHangup {
+                    return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[],"call_seq":2},"error":null}"#.utf8))
+                }
+                return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[{"index":1,"direction":"mo","state":"active","number":"10000"}],"call_seq":1},"error":null}"#.utf8))
+            default:
+                return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+            }
+        }
+
+        let session = U60ModemSession(configStore: store)
+        session.clientSessionConfigurationOverride = .u60Mock()
+        var snapshots: [CallSnapshot] = []
+        session.onCallSnapshot = { snapshots.append($0) }
+        session.start()
+
+        func pumpUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        pumpUntil { snapshots.contains { $0.phase == .active } }
+        check(snapshots.contains { $0.phase == .active }, "active call observed before rapid redial test")
+
+        var hangupResult: ModemActionResult?
+        var dialResult: ModemActionResult?
+        // Hang Up, then redial `10000` without waiting for the hang-up to
+        // complete: the dial request must serialize behind the held hang-up.
+        session.hangUp { hangupResult = $0 }
+        session.dial("10000") { dialResult = $0 }
+        pumpUntil(5) { hangupResult != nil && dialResult != nil }
+        check(hangupResult != nil, "hangUp completion delivered")
+        check(dialResult != nil, "immediate redial completion delivered")
+        if case .failure(let message)? = hangupResult {
+            check(false, "hangUp succeeded: \(message)")
+        }
+        if case .failure(let message)? = dialResult {
+            check(false, "rapid redial succeeded: \(message)")
+        }
+
+        let events = state.events
+        let finishedIndex = events.firstIndex(of: "hangup_finished")
+        let dialIndex = events.firstIndex(of: "dial_started")
+        check(events.first == "hangup_started", "hang-up request started first (events=\(events))")
+        check(
+            finishedIndex != nil && dialIndex != nil && finishedIndex! < dialIndex!,
+            "hangup_finished strictly before dial_started (events=\(events))"
+        )
+
+        pumpUntil(2) { snapshots.last?.phase == .dialing }
+        checkEqual(snapshots.last?.phase, .dialing, "rapid redial ends in optimistic .dialing")
+        checkEqual(snapshots.last?.number, "10000", "redial snapshot carries 10000")
+
+        var shutdownDone = false
+        session.shutdown { _ in shutdownDone = true }
+        pumpUntil(5) { shutdownDone }
+        check(shutdownDone, "rapid redial session shuts down")
+        U60MockURLProtocol.clearHandler()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")
