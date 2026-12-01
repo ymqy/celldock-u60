@@ -1991,3 +1991,17 @@
 "连接状态" = "连接状态";
 "音频已接通" = "音频已接通";
 "音频未接通" = "音频未接通";
+"Wi‑Fi" = "Wi‑Fi";
+"USB 网络" = "USB Network";
+"有线网络" = "Ethernet";
+"Wi‑Fi 无线直连" = "Wi‑Fi Direct LAN";
+"USB 网卡直连" = "USB LAN Direct";
+"有线局域网直连" = "Wired LAN Direct";
+"管理连接" = "Control Link";
+"接入方式" = "Connection";
+"设备厂商" = "Vendor";
+"设备型号" = "Model";
+"管理接口" = "Control Endpoint";
+"等待连接 ZTE U60 Pro" = "Waiting for ZTE U60 Pro";
+"正在恢复网关连接" = "Reconnecting to gateway";
+"网关连接异常" = "Gateway link error";

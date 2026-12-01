@@ -1173,6 +1173,46 @@ do {
     }
 }
 
+// MARK: - U60NetworkBridge transport classification
+
+do {
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en0", serviceName: "Wi-Fi"),
+        .wifi,
+        "Wi-Fi hyphen service resolves to .wifi"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en0", serviceName: "Wi\u{2011}Fi"),
+        .wifi,
+        "Wi-Fi non-breaking hyphen resolves to .wifi"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en8", serviceName: "ZTE Mobile Broadband"),
+        .usb,
+        "ZTE Mobile Broadband resolves to .usb"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en9", serviceName: "USB 10/100/1000 LAN"),
+        .usb,
+        "USB LAN adapter resolves to .usb"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en7", serviceName: "AX88179B"),
+        .ethernet,
+        "Ethernet adapter AX88179B resolves to .ethernet"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: "en5", serviceName: nil, hardwareType: "IEEE80211"),
+        .wifi,
+        "IEEE80211 hardwareType resolves to .wifi"
+    )
+    checkEqual(
+        U60NetworkBridge.classifyTransport(bsdName: nil, serviceName: nil),
+        .wifi,
+        "nil transport defaults to .wifi"
+    )
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")

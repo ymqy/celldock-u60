@@ -851,6 +851,11 @@ final class AppState: ObservableObject {
         u60Session.onSnapshot = { [weak self] snapshot in
             guard let self else { return }
             self.u60ModemSnapshot = snapshot
+            if snapshot.isConnected,
+               self.usbModemSnapshot.state == .disconnected,
+               self.transientMessage == L10n.tr("模块尚未连接。") {
+                self.dismissTransientMessage()
+            }
             self.updatePrimaryDisplayedModem()
             self.updateMenuBarIconVisibility()
             self.handleInitialSetupSnapshot(self.modem)
@@ -1096,12 +1101,12 @@ final class AppState: ObservableObject {
         for service in secondaryModemServices.values { service.refresh() }
         u60Session.refresh()
         networkController.refresh()
-        if modem.simReady {
+        if usbModemSnapshot.simReady {
             if euicc.cardKind == .eUICC {
                 euiccService.refresh()
             } else if !euicc.isBusy {
                 lastEUICCProbeIdentity = nil
-                updateEUICCDetection(for: modem)
+                updateEUICCDetection(for: usbModemSnapshot)
             }
         }
         for (locationID, service) in secondaryEUICCServices {
@@ -1683,6 +1688,7 @@ final class AppState: ObservableObject {
     }
 
     private func euiccServiceForModule(_ moduleID: CellularModuleID) -> EUICCService? {
+        if moduleID == .u60Wireless { return nil }
         if moduleID == activeCommunicationModuleID || moduleID == .compatibilityPrimary {
             return euiccService
         }

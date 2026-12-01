@@ -619,6 +619,51 @@ struct SIMManagementView: View {
         selectedModule?.id == .u60Wireless || selectedModem.usbIdentity == U60SnapshotMapper.usbIdentity
     }
 
+    private var u60Transport: U60LinkTransport {
+        U60NetworkBridge.detectedTransport(for: selectedNetwork)
+    }
+
+    private var u60ConnectionIcon: String {
+        switch u60Transport {
+        case .wifi: return "wifi"
+        case .usb: return "cable.connector"
+        case .ethernet: return "network"
+        }
+    }
+
+    private var u60ConnectionTitle: String {
+        switch u60Transport {
+        case .wifi: return L10n.tr("Wi‑Fi")
+        case .usb: return L10n.tr("USB 网络")
+        case .ethernet: return L10n.tr("有线网络")
+        }
+    }
+
+    private var u60ConnectionValue: String {
+        if let bsd = selectedNetwork.bsdName, !bsd.isEmpty {
+            return "\(bsd) · ZTE U60 Pro"
+        }
+        return "ZTE U60 Pro"
+    }
+
+    private var u60LinkModeText: String {
+        switch u60Transport {
+        case .wifi: return L10n.tr("Wi‑Fi 无线直连")
+        case .usb: return L10n.tr("USB 网卡直连")
+        case .ethernet: return L10n.tr("有线局域网直连")
+        }
+    }
+
+    private var u60NetworkInterfaceText: String {
+        guard let bsd = selectedNetwork.bsdName, !bsd.isEmpty else {
+            return L10n.tr("LAN / Wi-Fi（不改本机路由）")
+        }
+        if let service = selectedNetwork.serviceName, !service.isEmpty, service != bsd {
+            return "\(service) (\(bsd))"
+        }
+        return bsd
+    }
+
     private var selectedNetwork: CellularNetworkStatus {
         selectedModuleID.map(appState.networkStatus(for:)) ?? appState.network
     }
@@ -1198,22 +1243,24 @@ struct SIMManagementView: View {
 
             HStack(spacing: 0) {
                 overviewDeviceMetric(
-                    icon: "cable.connector",
-                    title: "USB",
-                    value: selectedModem.usbIdentity ?? L10n.tr("尚未读取")
+                    icon: isU60WirelessModule ? u60ConnectionIcon : "cable.connector",
+                    title: isU60WirelessModule ? u60ConnectionTitle : "USB",
+                    value: isU60WirelessModule
+                        ? u60ConnectionValue
+                        : (selectedModem.usbIdentity ?? L10n.tr("尚未读取"))
                 )
                 Divider().frame(height: 42)
                 overviewDeviceMetric(
                     icon: "globe",
-                    title: "联网模式",
+                    title: L10n.tr("联网模式"),
                     value: isU60WirelessModule
-                        ? L10n.tr("局域网无线直连")
+                        ? u60LinkModeText
                         : (selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置"))
                 )
                 Divider().frame(height: 42)
                 overviewDeviceMetric(
-                    icon: "terminal",
-                    title: "AT 接口",
+                    icon: isU60WirelessModule ? "link" : "terminal",
+                    title: isU60WirelessModule ? L10n.tr("管理连接") : "AT 接口",
                     value: selectedModem.isConnected ? L10n.tr("已连接") : L10n.tr("未连接"),
                     valueColor: selectedModem.isConnected ? .green : .secondary
                 )
@@ -1907,11 +1954,21 @@ struct SIMManagementView: View {
         VStack(spacing: 0) {
             informationRow(title: "模块状态", value: moduleStatusText, valueColor: moduleStatusColor)
             Divider()
-            informationRow(title: "USB 标识", value: selectedModem.usbIdentity ?? L10n.tr("尚未读取"))
+            if isU60WirelessModule {
+                informationRow(title: "接入方式", value: u60LinkModeText)
+            } else {
+                informationRow(title: "USB 标识", value: selectedModem.usbIdentity ?? L10n.tr("尚未读取"))
+            }
             Divider()
-            informationRow(title: "USB 厂商", value: selectedModem.usbVendorName ?? L10n.tr("尚未读取"))
+            informationRow(
+                title: isU60WirelessModule ? "设备厂商" : "USB 厂商",
+                value: selectedModem.usbVendorName ?? L10n.tr("尚未读取")
+            )
             Divider()
-            informationRow(title: "USB 产品", value: selectedModem.usbProductName ?? L10n.tr("尚未读取"))
+            informationRow(
+                title: isU60WirelessModule ? "设备型号" : "USB 产品",
+                value: selectedModem.usbProductName ?? L10n.tr("尚未读取")
+            )
             Divider()
             informationRow(title: "设备类型", value: hardwareFamilyText)
             Divider()
@@ -1952,19 +2009,21 @@ struct SIMManagementView: View {
             informationRow(
                 title: "联网模式",
                 value: isU60WirelessModule
-                    ? L10n.tr("局域网无线直连")
+                    ? u60LinkModeText
                     : (selectedModem.usbNetMode == 1 ? "CDC‑ECM" : L10n.tr("需要配置"))
             )
             Divider()
             informationRow(
                 title: "网络接口",
-                value: selectedNetwork.bsdName
-                    ?? (isU60WirelessModule
-                        ? L10n.tr("LAN / Wi-Fi（不改本机路由）")
-                        : L10n.tr("尚未创建"))
+                value: isU60WirelessModule
+                    ? u60NetworkInterfaceText
+                    : (selectedNetwork.bsdName ?? L10n.tr("尚未创建"))
             )
             Divider()
-            informationRow(title: "AT 接口", value: selectedModem.endpointDescription ?? L10n.tr("尚未读取"))
+            informationRow(
+                title: isU60WirelessModule ? "管理接口" : "AT 接口",
+                value: selectedModem.endpointDescription ?? L10n.tr("尚未读取")
+            )
         }
         .adaptiveGlassCard()
     }

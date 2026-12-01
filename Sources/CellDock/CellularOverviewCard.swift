@@ -463,12 +463,21 @@ struct CellularOverviewCard: View {
 
     private var signalSummary: String {
         switch displayedModem.operationalState {
-        case .absent: return L10n.tr("等待插入 QDC507")
+        case .absent:
+            return isU60WirelessModule
+                ? L10n.tr("等待连接 ZTE U60 Pro")
+                : L10n.tr("等待插入 QDC507")
         case .enumerating: return L10n.tr("正在等待 USB/AT 接口")
         case .initializing: return L10n.tr("正在初始化模组")
         case .restarting: return L10n.tr("正在等待模组断开并重启")
-        case .reconnecting: return L10n.tr("正在恢复 USB/AT 接口")
-        case .failed: return L10n.tr("AT 接口异常")
+        case .reconnecting:
+            return isU60WirelessModule
+                ? L10n.tr("正在恢复网关连接")
+                : L10n.tr("正在恢复 USB/AT 接口")
+        case .failed:
+            return isU60WirelessModule
+                ? L10n.tr("网关连接异常")
+                : L10n.tr("AT 接口异常")
         case .configurationRequired, .ready:
             break
         }

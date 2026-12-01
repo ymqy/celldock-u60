@@ -19,6 +19,13 @@ struct U60LocalInterfaceSnapshot: Equatable {
     var isSystemPrimary: Bool
 }
 
+/// Physical link medium between this Mac and the ZTE U60 Pro router.
+enum U60LinkTransport: Equatable {
+    case wifi
+    case usb
+    case ethernet
+}
+
 /// Bridges the router's cellular WAN state and the Mac's own routing view into
 /// a `CellularNetworkStatus`, and applies the user's data-network mode by
 /// toggling the router WAN plus (best-effort) reordering macOS network
@@ -57,6 +64,68 @@ enum U60NetworkBridge {
         status.ipv4Router = u60IPv4Router
         status.ipv6Address = U60SnapshotMapper.nonEmpty(wan?.ipv6_address) ?? localInterface?.localIPv6
         return status
+    }
+
+    // MARK: - Transport classification
+
+    /// Classifies the physical link medium reaching the U60 router so the UI
+    /// renders Wi‑Fi, USB network adapter, or wired Ethernet accurately.
+    static func classifyTransport(
+        bsdName: String?,
+        serviceName: String?,
+        hardwareType: String? = nil
+    ) -> U60LinkTransport {
+        let normalizedService = (serviceName ?? "")
+            .replacingOccurrences(of: "\u{2011}", with: "-")
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHardware = (hardwareType ?? "")
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if normalizedHardware == "ieee80211"
+            || normalizedService.contains("wi-fi")
+            || normalizedService.contains("wifi")
+            || normalizedService.contains("wlan")
+            || normalizedService.contains("airport") {
+            return .wifi
+        }
+        if normalizedService.contains("usb")
+            || normalizedService.contains("zte")
+            || normalizedService.contains("rndis")
+            || normalizedService.contains("cdc")
+            || normalizedService.contains("ecm")
+            || normalizedService.contains("ncm")
+            || normalizedService.contains("mobile broadband") {
+            return .usb
+        }
+        if !normalizedService.isEmpty {
+            return .ethernet
+        }
+        if let bsd = bsdName?.trimmingCharacters(in: .whitespacesAndNewlines), !bsd.isEmpty {
+            return bsd == "en0" ? .wifi : .ethernet
+        }
+        return .wifi
+    }
+
+    /// Resolves the live U60 physical link medium from `status` plus macOS
+    /// `SCNetworkInterfaceCopyAll()` metadata when available.
+    static func detectedTransport(for status: CellularNetworkStatus) -> U60LinkTransport {
+        var interfaceType: String?
+        var localizedName: String?
+        if let bsd = status.bsdName, !bsd.isEmpty,
+           let allInterfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for iface in allInterfaces where (SCNetworkInterfaceGetBSDName(iface) as String?) == bsd {
+                interfaceType = SCNetworkInterfaceGetInterfaceType(iface) as String?
+                localizedName = SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?
+                break
+            }
+        }
+        return classifyTransport(
+            bsdName: status.bsdName,
+            serviceName: status.serviceName ?? localizedName,
+            hardwareType: interfaceType
+        )
     }
 
     // MARK: - networksetup -listnetworkserviceorder parser

@@ -1988,3 +1988,17 @@
 "连接状态" = "连接状态";
 "音频已接通" = "音频已接通";
 "音频未接通" = "音频未接通";
+"Wi‑Fi" = "Wi‑Fi";
+"USB 网络" = "Réseau USB";
+"有线网络" = "Ethernet";
+"Wi‑Fi 无线直连" = "Wi‑Fi local direct";
+"USB 网卡直连" = "USB LAN direct";
+"有线局域网直连" = "LAN filaire direct";
+"管理连接" = "Lien de contrôle";
+"接入方式" = "Mode d’accès";
+"设备厂商" = "Fabricant";
+"设备型号" = "Modèle";
+"管理接口" = "Point de contrôle";
+"等待连接 ZTE U60 Pro" = "En attente du ZTE U60 Pro";
+"正在恢复网关连接" = "Reconnexion à la passerelle";
+"网关连接异常" = "Erreur de liaison passerelle";
