@@ -13,6 +13,7 @@ struct MessagesWindowView: View {
     @State private var unreadOnly = false
     @State private var isComposingNew = false
     @State private var newDestination = ""
+    @Environment(\.controlActiveState) private var controlActiveState
     @FocusState private var listFocused: Bool
 
     var body: some View {
@@ -61,6 +62,9 @@ struct MessagesWindowView: View {
             handlePresentationRequest()
             chooseDefaultConversationIfNeeded()
             handleFocusFirstItemRequest()
+            if isViewingConversationActively {
+                markSelectedConversationRead()
+            }
         }
         .onChange(of: model.requestSerial) { _, _ in
             handlePresentationRequest()
@@ -77,6 +81,20 @@ struct MessagesWindowView: View {
         .onChange(of: selectedConversationID) { _, _ in
             isComposingNew = false
             markSelectedConversationRead()
+        }
+        .onChange(of: selectedUnreadMessageIDs) { _, unreadIDs in
+            guard !unreadIDs.isEmpty, isViewingConversationActively else { return }
+            markSelectedConversationRead()
+        }
+        .onChange(of: controlActiveState) { _, state in
+            if state == .key, !isComposingNew {
+                markSelectedConversationRead()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if isViewingConversationActively {
+                markSelectedConversationRead()
+            }
         }
     }
 
@@ -181,7 +199,11 @@ struct MessagesWindowView: View {
         )
         .communicationSelectionHighlight(isSelected)
         .contentShape(Rectangle())
-        .onTapGesture { selectedConversationID = conversation.id }
+        .onTapGesture {
+            selectedConversationID = conversation.id
+            isComposingNew = false
+            markConversationRead(conversation)
+        }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .tag(conversation.id)
         .contextMenu {
@@ -226,6 +248,21 @@ struct MessagesWindowView: View {
         return conversations.first { $0.id == selectedConversationID }
     }
 
+    /// A conversation is being actively viewed when the thread (not the
+    /// new-message composer) is shown and the window/app actually has focus.
+    private var isViewingConversationActively: Bool {
+        !isComposingNew && (controlActiveState == .key || NSApplication.shared.isActive)
+    }
+
+    /// Incoming unread message ids inside the selected conversation; changes
+    /// to this value (a carrier reply landing while the thread is open) must
+    /// clear the badge without waiting for a selection change.
+    private var selectedUnreadMessageIDs: [SMSMessage.ID] {
+        (selectedConversation?.messages ?? [])
+            .filter { !$0.isOutgoing && !$0.isRead }
+            .map(\.id)
+    }
+
     private func presentedIdentity(for conversation: MessageConversation) -> String {
         appState.privacyPresentation.identity(
             contactName: contacts.displayName(for: conversation.address),
@@ -256,6 +293,9 @@ struct MessagesWindowView: View {
         if conversations.contains(where: { $0.id == id }) {
             selectedConversationID = id
             isComposingNew = false
+            if let conversation = conversations.first(where: { $0.id == id }) {
+                markConversationRead(conversation)
+            }
         } else if !appState.blocksActionWhileViewingOfflineLine() {
             newDestination = destination
             selectedConversationID = nil

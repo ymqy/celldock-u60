@@ -3381,9 +3381,13 @@ final class AppState: ObservableObject {
     }
 
     func markAllRead() {
+        let unreadU60 = messageStore.messages.filter { !$0.isRead && $0.moduleID == .u60Wireless }
         messageStore.markAllRead()
         messages = messageStore.messages
         scheduleVerificationAutoDelete()
+        if !unreadU60.isEmpty {
+            u60Session.markMessagesRead(unreadU60)
+        }
     }
 
     func delete(_ message: SMSMessage) {

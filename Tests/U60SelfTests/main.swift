@@ -1656,6 +1656,58 @@ do {
     }
 }
 
+// MARK: - markSMSRead / deleteSMS send numeric u64 id arrays (URLProtocol mock)
+
+do {
+    // The router backend (`zte-agent`) expects `struct SmsIds { ids: Vec<u64> }`
+    // — JSON unsigned integer arrays. String arrays are rejected with HTTP 400.
+    let baseURL = URL(string: "http://u60.mock.localhost:53120")!
+    U60MockURLProtocol.setHandler { request in
+        switch request.url?.path {
+        case "/api/auth/login":
+            return (200, Data(#"{"ok":true,"data":{"token":"tok-smsids"},"error":null}"#.utf8))
+        case "/api/sms/read", "/api/sms/delete":
+            return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+        default:
+            return (404, Data(#"{"ok":false,"error":"not found"}"#.utf8))
+        }
+    }
+    let client = U60APIClient(
+        candidatesProvider: { [baseURL] },
+        passwordProvider: { "unit-test-secret" },
+        sessionConfiguration: .u60Mock()
+    )
+    let box = U60AsyncBox()
+    runAsyncTest {
+        do {
+            try await client.markSMSRead(ids: ["167", " 42 "])
+            try await client.deleteSMS(ids: ["167"])
+        } catch {
+            box.error = error
+        }
+    }
+    check(box.error == nil, "markSMSRead/deleteSMS succeed: \(String(describing: box.error))")
+
+    let readRequests = U60MockURLProtocol.recordedRequests().filter { $0.url?.path == "/api/sms/read" }
+    checkEqual(readRequests.count, 1, "one /api/sms/read request")
+    if let read = readRequests.first {
+        let body = U60MockURLProtocol.body(of: read)
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        check(body?["ids"] as? [String] == nil, "read body must not serialize string ids")
+        checkEqual(body?["ids"] as? [Int], [167, 42], "read ids are JSON integers [167, 42] (whitespace trimmed)")
+    }
+
+    let deleteRequests = U60MockURLProtocol.recordedRequests().filter { $0.url?.path == "/api/sms/delete" }
+    checkEqual(deleteRequests.count, 1, "one /api/sms/delete request")
+    if let delete = deleteRequests.first {
+        let body = U60MockURLProtocol.body(of: delete)
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        check(body?["ids"] as? [String] == nil, "delete body must not serialize string ids")
+        checkEqual(body?["ids"] as? [Int], [167], "delete ids are JSON integers [167]")
+    }
+    U60MockURLProtocol.clearHandler()
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")

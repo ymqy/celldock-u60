@@ -897,15 +897,27 @@ actor U60APIClient {
     }
 
     func deleteSMS(ids: [String]) async throws {
-        let body = try jsonBody(["ids": ids])
-        try await requestVoid(
-            method: "POST", path: "/api/sms/delete", body: body, authenticated: true, timeout: 12.0
-        )
+        try await postSMSIDBatches(path: "/api/sms/delete", timeout: 12.0, ids: ids)
     }
 
     func markSMSRead(ids: [String]) async throws {
-        let body = try jsonBody(["ids": ids])
-        try await requestVoid(method: "POST", path: "/api/sms/read", body: body, authenticated: true)
+        try await postSMSIDBatches(path: "/api/sms/read", timeout: 3.0, ids: ids)
+    }
+
+    /// Sends positive unsigned integer SMS IDs in batches of up to 100 to match
+    /// `zte-agent`'s `SmsIds { ids: Vec<u64> }` contract (`1...100`, non-zero).
+    private func postSMSIDBatches(path: String, timeout: TimeInterval, ids: [String]) async throws {
+        let numericIDs = ids
+            .compactMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { $0 > 0 }
+        guard !numericIDs.isEmpty else { return }
+        for start in stride(from: 0, to: numericIDs.count, by: 100) {
+            let chunk = Array(numericIDs[start..<min(start + 100, numericIDs.count)])
+            let body = try jsonBody(["ids": chunk])
+            try await requestVoid(
+                method: "POST", path: path, body: body, authenticated: true, timeout: timeout
+            )
+        }
     }
 
     /// Enable or disable the router's cellular WAN data connection.
