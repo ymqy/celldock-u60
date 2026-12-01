@@ -109,9 +109,7 @@ final class StandaloneFlowWindowController: NSObject, NSWindowDelegate {
         window.title = title
         window.setContentSize(size)
         window.center()
-        NSApplication.shared.setActivationPolicy(.regular)
-        window.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        AppActivationPolicyCoordinator.activateRegularWindow(window)
     }
 
     private func close(_ flow: Flow) {
@@ -123,16 +121,13 @@ final class StandaloneFlowWindowController: NSObject, NSWindowDelegate {
               let flow = windows.first(where: { $0.value === closingWindow })?.key else {
             return
         }
+        // Detach the SwiftUI hierarchy so the closed window runs 0 layout
+        // passes once it is released from the windows dictionary.
+        closingWindow.contentViewController = nil
+        closingWindow.contentView = nil
         windows.removeValue(forKey: flow)
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  !self.windows.values.contains(where: \.isVisible),
-                  !MainWindowController.shared.isVisible,
-                  !CommunicationWindowController.shared.hasVisibleWindows,
-                  !InitialSetupWindowController.shared.isVisible else {
-                return
-            }
-            NSApplication.shared.setActivationPolicy(.accessory)
+        DispatchQueue.main.async {
+            AppActivationPolicyCoordinator.revertToAccessoryIfNoVisibleWindows()
         }
     }
 }

@@ -74,7 +74,7 @@ final class UpdaterManager: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func checkForUpdates() {
         #if !DEBUG
-        NSApp.setActivationPolicy(.regular)
+        AppActivationPolicyCoordinator.setRegularIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         controller.checkForUpdates(nil)
         #endif

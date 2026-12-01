@@ -82,13 +82,19 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func makeHostingController(appState: AppState) -> NSHostingController<AnyView> {
+        let rootView = AnyView(
+            MenuContentView(presentation: .window)
+                .environmentObject(appState)
+                .cellDockLanguageEnvironment()
+        )
+        return NSHostingController(rootView: rootView)
+    }
+
     private func showWindow() {
         guard let appState else { return }
         if window == nil {
-            let rootView = MenuContentView(presentation: .window)
-                .environmentObject(appState)
-                .cellDockLanguageEnvironment()
-            let hostingController = NSHostingController(rootView: rootView)
+            let hostingController = makeHostingController(appState: appState)
             let window = NSWindow(contentViewController: hostingController)
             window.title = L10n.tr("设备与网络")
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -106,11 +112,15 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             window.delegate = self
             window.center()
             self.window = window
+        } else if let existing = window, existing.contentViewController == nil {
+            // The hosting controller was detached when the window closed;
+            // reattach it while preserving the user's saved size and position.
+            let savedFrame = existing.frame
+            existing.contentViewController = makeHostingController(appState: appState)
+            existing.setFrame(savedFrame, display: false)
         }
 
-        NSApplication.shared.setActivationPolicy(.regular)
-        window?.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        AppActivationPolicyCoordinator.activateRegularWindow(window)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -119,10 +129,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         appState?.dismissTransientMessage()
         cancelPendingClose()
         closesAfterPresentedFlow = false
-        if !StandaloneFlowWindowController.shared.hasVisibleWindows,
-           !CommunicationWindowController.shared.hasVisibleWindows,
-           !InitialSetupWindowController.shared.isVisible {
-            NSApplication.shared.setActivationPolicy(.accessory)
+        // Detach the SwiftUI hierarchy so the closed window runs 0 layout
+        // passes in the background. showWindow() reattaches it on reopen.
+        window?.contentViewController = nil
+        window?.contentView = nil
+        // The window is still visible during windowWillClose, so defer the
+        // accessory fallback until close finishes.
+        DispatchQueue.main.async {
+            AppActivationPolicyCoordinator.revertToAccessoryIfNoVisibleWindows()
         }
     }
 }

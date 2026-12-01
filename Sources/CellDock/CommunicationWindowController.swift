@@ -232,40 +232,50 @@ final class CommunicationWindowController: NSObject, NSWindowDelegate {
         isFullCallForeground || CallIslandWindowController.shared.isVisible
     }
 
+    private func makeHostingController(
+        for kind: Kind,
+        appState: AppState
+    ) -> NSHostingController<AnyView> {
+        let rootView: AnyView
+        switch kind {
+        case .phone:
+            rootView = AnyView(
+                PhoneWindowView(
+                    model: phoneModel,
+                    messagesModel: messagesModel,
+                    contacts: SystemContactStore.shared
+                )
+                .environmentObject(appState)
+                .cellDockLanguageEnvironment()
+            )
+        case .messages:
+            rootView = AnyView(
+                MessagesWindowView(
+                    model: messagesModel,
+                    contacts: SystemContactStore.shared,
+                    sidebarWidth: .constant(CommunicationUI.sidebarWidth)
+                )
+                .environmentObject(appState)
+                .cellDockLanguageEnvironment()
+            )
+        }
+        return NSHostingController(rootView: rootView)
+    }
+
     private func show(_ kind: Kind) {
         guard let appState else { return }
         let window: NSWindow
         if let existing = windows[kind] {
             window = existing
-        } else {
-            let hostingController: NSHostingController<AnyView>
-            switch kind {
-            case .phone:
-                hostingController = NSHostingController(
-                    rootView: AnyView(
-                        PhoneWindowView(
-                            model: phoneModel,
-                            messagesModel: messagesModel,
-                            contacts: SystemContactStore.shared
-                        )
-                        .environmentObject(appState)
-                        .cellDockLanguageEnvironment()
-                    )
-                )
-            case .messages:
-                hostingController = NSHostingController(
-                    rootView: AnyView(
-                        MessagesWindowView(
-                            model: messagesModel,
-                            contacts: SystemContactStore.shared,
-                            sidebarWidth: .constant(CommunicationUI.sidebarWidth)
-                        )
-                        .environmentObject(appState)
-                        .cellDockLanguageEnvironment()
-                    )
-                )
+            if existing.contentViewController == nil {
+                // The hosting controller was detached when the window closed;
+                // reattach it while preserving the user's saved size and position.
+                let savedFrame = existing.frame
+                existing.contentViewController = makeHostingController(for: kind, appState: appState)
+                existing.setFrame(savedFrame, display: false)
             }
-
+        } else {
+            let hostingController = makeHostingController(for: kind, appState: appState)
             window = NSWindow(contentViewController: hostingController)
             window.title = kind == .phone ? communicationWindowTitle : L10n.tr("短信")
             window.styleMask = [
@@ -306,9 +316,7 @@ final class CommunicationWindowController: NSObject, NSWindowDelegate {
             window.title = communicationWindowTitle
         }
 
-        NSApplication.shared.setActivationPolicy(.regular)
-        window.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        AppActivationPolicyCoordinator.activateRegularWindow(window)
         DispatchQueue.main.async { [weak self] in
             self?.updateCallIslandVisibility()
         }
@@ -339,17 +347,15 @@ final class CommunicationWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // Detach the SwiftUI hierarchy so the closed window runs 0 layout
+        // passes in the background. show(_:) reattaches it on reopen.
+        let closingWindow = notification.object as? NSWindow
+        closingWindow?.contentViewController = nil
+        closingWindow?.contentView = nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.updateCallIslandVisibility()
-            guard
-                  !self.hasVisibleWindows,
-                  !MainWindowController.shared.isVisible,
-                  !StandaloneFlowWindowController.shared.hasVisibleWindows,
-                  !InitialSetupWindowController.shared.isVisible else {
-                return
-            }
-            NSApplication.shared.setActivationPolicy(.accessory)
+            AppActivationPolicyCoordinator.revertToAccessoryIfNoVisibleWindows()
         }
     }
 

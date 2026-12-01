@@ -62,11 +62,10 @@ final class InitialSetupWindowController: NSObject, NSWindowDelegate {
         window.setContentSize(Self.compactContentSize)
         center(window)
 
-        NSApp.setActivationPolicy(.regular)
+        AppActivationPolicyCoordinator.setRegularIfNeeded()
         SettingsSceneWindowRegistry.shared.orderOut()
         self.window = window
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppActivationPolicyCoordinator.activateRegularWindow(window)
 
         if appState.modem.initialSetupState == .ready {
             scheduleDismissAfterSuccess()
@@ -131,10 +130,13 @@ final class InitialSetupWindowController: NSObject, NSWindowDelegate {
         isSuccessDismissalScheduled = false
         appState?.initialSetupDidDismiss()
 
-        guard !MainWindowController.shared.isVisible,
-              !StandaloneFlowWindowController.shared.hasVisibleWindows,
-              !CommunicationWindowController.shared.hasVisibleWindows else { return }
-        NSApp.setActivationPolicy(.accessory)
+        // Release the NSHostingView so the setup flow runs 0 SwiftUI layout
+        // passes in the background; show() builds a fresh window next time.
+        window?.contentView = nil
+        window?.contentViewController = nil
+        self.window = nil
+
+        AppActivationPolicyCoordinator.revertToAccessoryIfNoVisibleWindows()
     }
 
     private var canClose: Bool {

@@ -5,15 +5,17 @@ import SwiftUI
 @main
 struct CellDockApp: App {
     @NSApplicationDelegateAdaptor(AppTerminationDelegate.self) private var appDelegate
-    @StateObject private var appState: AppState
+    // Holding @StateObject on App forces SwiftUI to re-evaluate App.body and
+    // .commands on every AppState objectWillChange, which triggers WindowServer
+    // SetMenuBars IPCs while the app is backgrounded. A plain container keeps
+    // observation inside the windows that actually render AppState.
+    private let runtime = AppRuntimeContainer()
 
     init() {
         ModuleMaintenanceCLI.runIfRequested()
         AppIdentityMigration.migratePreferencesIfNeeded()
-        let state = AppState()
-        _appState = StateObject(wrappedValue: state)
-        state.start()
-        appDelegate.configure(appState: state)
+        runtime.appState.start()
+        appDelegate.configure(appState: runtime.appState)
     }
 
     var body: some Scene {
@@ -21,7 +23,7 @@ struct CellDockApp: App {
             Color.clear
                 .frame(width: 1, height: 1)
                 .onAppear {
-                    appState.showPhoneWindow(section: .settings)
+                    runtime.appState.showPhoneWindow(section: .settings)
                     DispatchQueue.main.async {
                         SettingsSceneWindowRegistry.shared.orderOut()
                     }
@@ -30,7 +32,39 @@ struct CellDockApp: App {
                 .cellDockLanguageEnvironment()
         }
         .commands {
-            CellDockCommands(appState: appState)
+            CellDockCommands(appState: runtime.appState)
+        }
+    }
+}
+
+@MainActor
+private final class AppRuntimeContainer {
+    let appState = AppState()
+}
+
+@MainActor
+enum AppActivationPolicyCoordinator {
+    static func activateRegularWindow(_ window: NSWindow?) {
+        setRegularIfNeeded()
+        window?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    static func setRegularIfNeeded() {
+        if NSApplication.shared.activationPolicy() != .regular {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
+    }
+
+    static func revertToAccessoryIfNoVisibleWindows() {
+        guard !MainWindowController.shared.isVisible,
+              !StandaloneFlowWindowController.shared.hasVisibleWindows,
+              !CommunicationWindowController.shared.hasVisibleWindows,
+              !InitialSetupWindowController.shared.isVisible else {
+            return
+        }
+        if NSApplication.shared.activationPolicy() != .accessory {
+            NSApplication.shared.setActivationPolicy(.accessory)
         }
     }
 }

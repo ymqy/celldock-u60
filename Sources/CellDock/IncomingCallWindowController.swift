@@ -64,6 +64,13 @@ final class CallIslandWindowController: NSObject, NSWindowDelegate {
     func dismiss() {
         presentation.isExpanded = false
         panel?.orderOut(nil)
+        // Release the CallIslandView (and its .alert) so no SwiftUI layout
+        // stays live in the background after hangup. ensurePanel() rebuilds
+        // the panel from the stored origin on the next call.
+        panel?.delegate = nil
+        panel?.contentView = nil
+        panel?.contentViewController = nil
+        panel = nil
     }
 
     private func ensurePanel(appState: AppState) {
@@ -174,7 +181,7 @@ final class CallIslandWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func screenParametersDidChange() {
-        guard let panel else { return }
+        guard let panel, panel.isVisible else { return }
         panel.setFrame(constrainedFrame(panel.frame), display: true)
     }
 }
