@@ -190,7 +190,7 @@ final class InitialSetupWindowController: NSObject, NSWindowDelegate {
             let material = NSVisualEffectView(frame: bounds)
             material.material = .popover
             material.blendingMode = .behindWindow
-            material.state = .active
+            material.state = .followsWindowActiveState
             backdrop = material
         }
         backdrop.autoresizingMask = [.width, .height]

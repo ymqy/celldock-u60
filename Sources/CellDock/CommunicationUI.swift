@@ -152,7 +152,7 @@ private struct CommunicationSidebarMaterial: NSViewRepresentable {
     private func configure(_ effectView: NSVisualEffectView) {
         effectView.material = .sidebar
         effectView.blendingMode = .behindWindow
-        effectView.state = .active
+        effectView.state = .followsWindowActiveState
         effectView.isEmphasized = false
     }
 }
