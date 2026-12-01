@@ -797,6 +797,11 @@ actor U60APIClient {
     private var activeBaseURL: URL?
     private var activeBaseSelectedAt: Date?
     private var token: String?
+    /// Set by `invalidate()`: `URLSession` raises an uncatchable
+    /// `NSGenericException` when a *new* task is created on an invalidated
+    /// session, so every request entry point checks this flag first (the
+    /// actor guarantees no interleaving between the check and task creation).
+    private var isInvalidated = false
 
     init(
         candidates: [URL],
@@ -836,11 +841,21 @@ actor U60APIClient {
         return URLSession(configuration: configuration)
     }
 
+    /// Tears down the backing session: pending and keep-alive requests on a
+    /// stale Wi‑Fi IP fail immediately instead of hanging until the request
+    /// timeout, so a rebuilt client can take over without socket residue.
+    func invalidate() {
+        guard !isInvalidated else { return }
+        isInvalidated = true
+        session.invalidateAndCancel()
+    }
+
     // MARK: API
 
-    func fetchCellHub() async throws -> (payload: U60CellHubPayload, baseURL: URL) {
+    func fetchCellHub(timeout: TimeInterval = 1.8) async throws -> (payload: U60CellHubPayload, baseURL: URL) {
         let (payload, base): (U60CellHubPayload, URL) = try await requestWithBase(
-            method: "GET", path: "/api/voice/cell-hub", body: nil, authenticated: true, as: U60CellHubPayload.self
+            method: "GET", path: "/api/voice/cell-hub", body: nil, authenticated: true,
+            as: U60CellHubPayload.self, timeout: timeout
         )
         return (payload, base)
     }
@@ -1036,7 +1051,7 @@ actor U60APIClient {
         retryAuth: Bool, timeout: TimeInterval = 3.0
     ) async throws -> U60Envelope<T> {
         if authenticated, token == nil {
-            try await login(base: base)
+            try await login(base: base, timeout: timeout)
         }
         let url: URL
         if let resolved = URL(string: path, relativeTo: base)?.absoluteURL {
@@ -1054,6 +1069,11 @@ actor U60APIClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        // Actor isolation makes this check atomic with the task creation below:
+        // invalidate() can only run while this task is suspended, never between.
+        if isInvalidated {
+            throw U60APIError.transport("U60 client invalidated")
+        }
         let data: Data
         let response: URLResponse
         do {
@@ -1065,7 +1085,7 @@ actor U60APIClient {
 
         if status == 401, authenticated, retryAuth {
             token = nil
-            try await login(base: base)
+            try await login(base: base, timeout: timeout)
             return try await requestOnce(
                 base: base, method: method, path: path, body: body, authenticated: authenticated,
                 as: type, retryAuth: false, timeout: timeout
@@ -1090,16 +1110,19 @@ actor U60APIClient {
         }
     }
 
-    private func login(base: URL) async throws {
+    private func login(base: URL, timeout: TimeInterval = 3.0) async throws {
         guard let url = URL(string: "/api/auth/login", relativeTo: base)?.absoluteURL else {
             throw U60APIError.invalidBaseURL
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 3.0
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try jsonBody(["password": passwordProvider()])
+        if isInvalidated {
+            throw U60APIError.transport("U60 client invalidated")
+        }
         let data: Data
         let response: URLResponse
         do {

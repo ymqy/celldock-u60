@@ -201,6 +201,38 @@ enum U60NetworkBridge {
 
     // MARK: - Local interface resolution
 
+    /// Fast (`getifaddrs`-only, zero subprocess) fingerprint of every usable
+    /// physical LAN interface: Wi‑Fi / Ethernet / bridge interfaces that are
+    /// UP & RUNNING with a non-link-local address. Loopback, VPN tunnels
+    /// (`utun*`), AWDL, `llw*`, `gif*`, `stf*` and `anpi*` are intentionally
+    /// excluded so a VPN or AWDL change never masks a physical Wi‑Fi/Ethernet
+    /// switch. Callers diff `signature` across network-change notifications to
+    /// detect SSID / IP / link switches in milliseconds.
+    static func activePhysicalNetworkSignature() -> (hasUsableLANInterface: Bool, signature: String) {
+        let excludedPrefixes = ["lo", "utun", "awdl", "llw", "gif", "stf", "anpi"]
+        var entries: [(bsdName: String, entry: String)] = []
+        for interface in interfaceSnapshots() {
+            let bsdName = interface.bsdName
+            guard interface.isUpAndRunning,
+                  bsdName.hasPrefix("en") || bsdName.hasPrefix("bridge"),
+                  !excludedPrefixes.contains(where: { bsdName.hasPrefix($0) }),
+                  hasUsableAddress(interface) else {
+                continue
+            }
+            let ipv4 = interface.ipv4Addresses.filter { isUsableIPv4($0) }.sorted()
+            let ipv6 = interface.ipv6Addresses.filter { isGlobalOrULAAPrv6($0) }.sorted()
+            entries.append((
+                bsdName,
+                "\(bsdName):\(ipv4.joined(separator: ","))|\(ipv6.joined(separator: ","))"
+            ))
+        }
+        entries.sort { $0.bsdName < $1.bsdName }
+        return (
+            hasUsableLANInterface: !entries.isEmpty,
+            signature: entries.map(\.entry).joined(separator: ";")
+        )
+    }
+
     static func resolveLocalInterface(endpointURL: URL?) -> U60LocalInterfaceSnapshot {
         let host = endpointURL
             .flatMap { U60TextCodec.extractHost(from: $0) }

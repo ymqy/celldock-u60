@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import SystemConfiguration
 #if canImport(CellDockNetworkIPC)
 import CellDockNetworkIPC
 #endif
@@ -202,6 +204,20 @@ enum U60SnapshotMapper {
 
 // MARK: - U60 communication session
 
+/// Weak trampoline retained as the `SCDynamicStore` refCon through the
+/// `SCDynamicStoreContext` retain/release hooks: the store owns exactly one
+/// `Unmanaged` reference, the callout only ever dereferences through the weak
+/// `session`, so there is zero use-after-free risk once the session is gone.
+private final class U60NetworkObserverBox: CustomStringConvertible {
+    weak var session: U60ModemSession?
+
+    init(session: U60ModemSession) {
+        self.session = session
+    }
+
+    var description: String { "U60NetworkObserverBox(live: \(session != nil))" }
+}
+
 @MainActor
 final class U60ModemSession: CellularModemSessionProtocol {
     // Callbacks always dispatched on `.main`.
@@ -242,6 +258,27 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private var pollSleepTask: Task<Void, Never>?
     private var started = false
     private var lastBaseURL: URL?
+
+    // MARK: real-time system network monitoring
+    //
+    // `NWPathMonitor` + `SCDynamicStore` wake the poll loop the instant the
+    // Mac switches Wi‑Fi SSIDs / IPs / links, instead of waiting for the next
+    // scheduled poll to notice the router is gone. Only active in production
+    // (`clientSessionConfigurationOverride == nil`); tests drive
+    // `handleSystemNetworkChange(lanOverride:)` directly.
+    private let networkWatchQueue = DispatchQueue(label: "app.celldock.u60.netwatch")
+    private var pathMonitor: NWPathMonitor?
+    private var dynamicStore: SCDynamicStore?
+    private var networkChangeDebounceTask: Task<Void, Never>?
+
+    // MARK: reachability / reconnect state
+    private var consecutivePollFailures = 0
+    private var pendingNetworkChangeProbe = false
+    private var lastConnectedNetworkSignature: String?
+    /// Bumped whenever an in-flight `fetchCellHub` result must be discarded
+    /// (network change, lifecycle reset) so stale polls never resurrect the
+    /// just-cleared disconnected state.
+    private var pollGeneration: UInt64 = 0
 
     /// 5s-TTL cache for `U60NetworkBridge.resolveLocalInterface(endpointURL:)`
     /// (walks system configuration; too expensive to run every poll).
@@ -321,6 +358,9 @@ final class U60ModemSession: CellularModemSessionProtocol {
         guard !started else { return }
         started = true
         rebuildClient()
+        if clientSessionConfigurationOverride == nil {
+            startNetworkObserver()
+        }
         pollTask = Task { @MainActor [weak self] in
             await self?.pollLoop()
         }
@@ -330,6 +370,11 @@ final class U60ModemSession: CellularModemSessionProtocol {
         started = false
         pollTask?.cancel()
         pollTask = nil
+        stopNetworkObserver()
+        consecutivePollFailures = 0
+        pendingNetworkChangeProbe = false
+        lastConnectedNetworkSignature = nil
+        pollGeneration &+= 1
         dialConfirmedOnRouter = false
         postDialBaselineSeq = nil
         resetPublishedCaches()
@@ -339,6 +384,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
         onNetworkStatus?(CellularNetworkStatus())
         onRouterThroughput?(nil)
         onRouterWANUp?(nil)
+        tearDownClient()
     }
 
     /// Configuration or password changed: drop the interface cache and the
@@ -346,6 +392,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
     /// the next cycle republishes every callback with fresh values.
     func reconfigure() {
         resetPublishedCaches()
+        consecutivePollFailures = 0
+        pendingNetworkChangeProbe = false
+        lastConnectedNetworkSignature = nil
+        pollGeneration &+= 1
         rebuildClient()
         if started {
             wakePollLoop()
@@ -362,11 +412,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.started = false
             self.pollTask?.cancel()
             self.pollTask = nil
+            self.stopNetworkObserver()
+            self.consecutivePollFailures = 0
+            self.pendingNetworkChangeProbe = false
+            self.lastConnectedNetworkSignature = nil
+            self.pollGeneration &+= 1
             self.dialConfirmedOnRouter = false
             self.postDialBaselineSeq = nil
             self.onNetworkStatus?(CellularNetworkStatus())
             self.onRouterThroughput?(nil)
             self.onRouterWANUp?(nil)
+            self.tearDownClient()
             let transport = self.audioTransport
             weak let weakSession = self
             transport.stop {
@@ -376,6 +432,18 @@ final class U60ModemSession: CellularModemSessionProtocol {
                     completion(true)
                 }
             }
+        }
+    }
+
+    /// Safety net: the `SCDynamicStore` callout fires on `networkWatchQueue`
+    /// and the `NWPathMonitor` keeps a runloop source alive, so both must be
+    /// torn down even if `stop()` / `shutdown()` were never called. Stored
+    /// properties are safe to touch from `deinit`; only the C teardown calls
+    /// are made here (no main-actor-isolated method invocations).
+    deinit {
+        pathMonitor?.cancel()
+        if let store = dynamicStore {
+            SCDynamicStoreSetDispatchQueue(store, nil)
         }
     }
 
@@ -390,7 +458,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     // MARK: configuration
 
+    private func tearDownClient() {
+        let oldClient = client
+        client = nil
+        clientConfigSignature = nil
+        if let oldClient {
+            Task { await oldClient.invalidate() }
+        }
+    }
+
     private func rebuildClient() {
+        tearDownClient()
         let config = configStore.config
         let candidates = config.candidateBaseURLs()
         let password = U60Keychain.loadPassword()
@@ -417,6 +495,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
         if let client, signature == clientConfigSignature {
             return client
         }
+        tearDownClient()
         let rebuilt = U60APIClient(
             candidatesProvider: { candidates },
             passwordProvider: { password },
@@ -448,9 +527,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
             // Fast window during/just after calls; foreground cadence while
             // any consuming UI is visible (or unwired, e.g. tests); a slow
             // 1.5s idle poll only when explicitly backgrounded with no call.
+            // A network-change probe polls at 50ms; a settled disconnected
+            // session polls at a lightweight 0.9s (an `NWPathMonitor` /
+            // `SCDynamicStore` notification or `refresh()` wakes it in 0ms
+            // when the user switches back to the U60 network).
             let interval: TimeInterval
-            if inFastPollWindow {
+            if pendingNetworkChangeProbe {
+                interval = 0.05
+            } else if inFastPollWindow {
                 interval = 0.25
+            } else if lastPublishedSnapshot?.state == .disconnected && consecutivePollFailures >= 2 {
+                interval = 0.9
             } else if isUIActiveProvider?() ?? true {
                 interval = 0.45
             } else {
@@ -478,19 +565,210 @@ final class U60ModemSession: CellularModemSessionProtocol {
         pollSleepTask = nil
     }
 
+    // MARK: system network observation
+
+    private func startNetworkObserver() {
+        guard pathMonitor == nil else { return }
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleNetworkObserverNotification()
+            }
+        }
+        monitor.start(queue: networkWatchQueue)
+        pathMonitor = monitor
+
+        let box = U60NetworkObserverBox(session: self)
+        let callout: SCDynamicStoreCallBack = { _, _, info in
+            guard let info else { return }
+            let observed = Unmanaged<U60NetworkObserverBox>.fromOpaque(info).takeUnretainedValue()
+            guard let session = observed.session else { return }
+            Task { @MainActor [weak session] in
+                session?.handleNetworkObserverNotification()
+            }
+        }
+        let notificationKeys = [
+            "State:/Network/Global/IPv4",
+            "State:/Network/Global/IPv6"
+        ]
+        let notificationPatterns = [
+            "State:/Network/Interface/.*/IPv4",
+            "State:/Network/Interface/.*/IPv6",
+            "State:/Network/Interface/.*/Link",
+            "State:/Network/Interface/.*/AirPort"
+        ]
+        // `SCDynamicStoreCreate` retains `context.info` via `retain` and
+        // balances every internal retain through `release`, so `box` stays
+        // safely memory-managed with zero leak or double-release risk.
+        let store: SCDynamicStore? = withExtendedLifetime(box) {
+            var context = SCDynamicStoreContext(
+                version: 0,
+                info: Unmanaged.passUnretained(box).toOpaque(),
+                retain: { pointer in
+                    UnsafeRawPointer(
+                        Unmanaged<U60NetworkObserverBox>.fromOpaque(pointer).retain().toOpaque()
+                    )
+                },
+                release: { pointer in
+                    Unmanaged<U60NetworkObserverBox>.fromOpaque(pointer).release()
+                },
+                copyDescription: { pointer in
+                    let observed = Unmanaged<U60NetworkObserverBox>.fromOpaque(pointer).takeUnretainedValue()
+                    return Unmanaged.passRetained("\(observed)" as CFString)
+                }
+            )
+            return SCDynamicStoreCreate(
+                nil,
+                "app.celldock.u60.netwatch" as CFString,
+                callout,
+                &context
+            )
+        }
+        if let store {
+            SCDynamicStoreSetNotificationKeys(
+                store,
+                notificationKeys as CFArray,
+                notificationPatterns as CFArray
+            )
+            SCDynamicStoreSetDispatchQueue(store, networkWatchQueue)
+            dynamicStore = store
+        }
+    }
+
+    private func stopNetworkObserver() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let store = dynamicStore {
+            SCDynamicStoreSetDispatchQueue(store, nil)
+            // Dropping the last Swift reference deallocates the store, which
+            // runs the context `release` on the retained box exactly once.
+            dynamicStore = nil
+        }
+        networkChangeDebounceTask?.cancel()
+        networkChangeDebounceTask = nil
+    }
+
+    /// Fires on `.main` from `NWPathMonitor` / `SCDynamicStore` notifications.
+    /// A vanished physical LAN transitions the UI instantly (0ms); any other
+    /// change is coalesced through a cancellable 60ms debounce so a burst of
+    /// interface notifications triggers a single fast probe.
+    private func handleNetworkObserverNotification() {
+        guard started, clientSessionConfigurationOverride == nil else { return }
+        let net = U60NetworkBridge.activePhysicalNetworkSignature()
+        if !net.hasUsableLANInterface {
+            networkChangeDebounceTask?.cancel()
+            networkChangeDebounceTask = nil
+            handleSystemNetworkChange(lanOverride: net)
+            return
+        }
+        guard networkChangeDebounceTask == nil else { return }
+        networkChangeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            self.networkChangeDebounceTask = nil
+            self.handleSystemNetworkChange()
+        }
+    }
+
+    /// Immediate disconnect / fast-reconnect entry point for real system
+    /// network changes (Wi‑Fi SSID/IP/link switches, VPN, sleep/wake).
+    /// `lanOverride` lets tests inject a deterministic interface state.
+    @MainActor func handleSystemNetworkChange(
+        lanOverride: (hasUsableLANInterface: Bool, signature: String)? = nil
+    ) {
+        guard started, configStore.config.isEnabled else { return }
+        cachedLocalInterface = nil
+        let net = lanOverride ?? U60NetworkBridge.activePhysicalNetworkSignature()
+        if !net.hasUsableLANInterface && configStore.config.endpointMode != .custom {
+            // No usable LAN at all and the endpoint is not a user-pinned
+            // custom URL: the router is definitively unreachable. Flip the UI
+            // to disconnected synchronously (0ms) and arm fast reconnect.
+            pendingNetworkChangeProbe = true
+            pollGeneration &+= 1
+            markDisconnected()
+            rebuildClient()
+            wakePollLoop()
+            return
+        }
+        if net.signature != lastConnectedNetworkSignature {
+            // Same-looking connectivity on a different network (SSID / IP
+            // change): rebuild the client so hung requests on the old Wi‑Fi
+            // IP cancel immediately, then probe at fast-probe cadence.
+            pendingNetworkChangeProbe = true
+            pollGeneration &+= 1
+            rebuildClient()
+            wakePollLoop()
+        }
+    }
+
+    /// Synchronous "the router is gone" transition: clears every connected-
+    /// state field and republishes empty snapshots so the UI stops claiming
+    /// `已就绪 · 数据可用` while the poll loop retries in the background.
+    private func markDisconnected() {
+        consecutivePollFailures = max(consecutivePollFailures, 1)
+        lastBaseURL = nil
+        cachedLocalInterface = nil
+        lastConnectedNetworkSignature = nil
+        // Keep `hasCompletedInitialSMSSync` intact: reconnecting re-syncs SMS
+        // without re-alerting messages that were already surfaced.
+        lastSMSSyncAt = .distantPast
+        dialingGraceUntil = .distantPast
+        answeredGraceUntil = .distantPast
+        dialConfirmedOnRouter = false
+        postDialBaselineSeq = nil
+        currentCallPhase = .idle
+        currentCallNumber = nil
+        currentCallDirection = nil
+        currentCallStartedAt = nil
+        audioDescriptor = nil
+        currentAudioBaseURL = nil
+        audioTransport.stop { }
+        publishSnapshot(ModemSnapshot())
+        publishCall(idle: true)
+        publishRadioNetSelect(nil)
+        publishRouterWANUp(nil)
+        publishRouterThroughput(nil)
+        publishNetworkStatus(CellularNetworkStatus())
+    }
+
     private func pollOnce(forceSMS: Bool) async {
         guard started else { return }
         guard configStore.config.isEnabled else { return }
         guard let client = ensureClient() else { return }
+        let generation = pollGeneration
+        let isFastProbe = pendingNetworkChangeProbe
+        let hubTimeout: TimeInterval = isFastProbe ? 0.75 : 1.8
+        var wasDisconnected = false
         do {
-            let result = try await client.fetchCellHub()
+            let result = try await client.fetchCellHub(timeout: hubTimeout)
+            guard pollGeneration == generation else { return }
+            wasDisconnected = lastPublishedSnapshot?.isConnected != true
+            consecutivePollFailures = 0
+            pendingNetworkChangeProbe = false
+            lastConnectedNetworkSignature = U60NetworkBridge.activePhysicalNetworkSignature().signature
             lastBaseURL = result.baseURL
             handleCellHub(result.payload, baseURL: result.baseURL)
             publishLastError(nil)
         } catch {
+            // A network change happened while this request was in flight:
+            // its failure says nothing about the new network, so discard it
+            // without touching the failure counters or SMS state.
+            if pollGeneration != generation { return }
+            consecutivePollFailures += 1
+            // A probe right after a detected network change fails fast: one
+            // error is enough to declare the old endpoint gone. Steady-state
+            // polling tolerates a single transient error before disconnecting.
+            let failureThreshold = isFastProbe ? 1 : 2
+            if consecutivePollFailures >= failureThreshold {
+                pendingNetworkChangeProbe = false
+                markDisconnected()
+            }
             publishLastError(error.localizedDescription)
+            return
         }
-        if forceSMS, !isSyncingSMS {
+        if (forceSMS || wasDisconnected) && !isSyncingSMS {
             // Never delay the next call poll behind the (slower) SMS list:
             // sync concurrently with an in-flight guard.
             isSyncingSMS = true

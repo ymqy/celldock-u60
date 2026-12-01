@@ -1708,6 +1708,157 @@ do {
     U60MockURLProtocol.clearHandler()
 }
 
+// MARK: - Wi-Fi switch instant disconnect & fast reconnect (U60ModemSession)
+
+final class U60ReconnectTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _failForever = false
+    private var _transientFailures = 0
+    private var _hubCount = 0
+
+    var failForever: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _failForever }
+        set { lock.lock(); _failForever = newValue; lock.unlock() }
+    }
+    func setTransientFailures(_ count: Int) {
+        lock.lock(); _transientFailures = count; lock.unlock()
+    }
+    var hubCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _hubCount
+    }
+    func nextHubIsHealthy() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        _hubCount += 1
+        if _failForever { return false }
+        if _transientFailures > 0 {
+            _transientFailures -= 1
+            return false
+        }
+        return true
+    }
+}
+
+do {
+    let suiteName = "com.celldock.u60.reconnect.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    MainActor.assumeIsolated {
+        let store = U60ConfigStore(defaults: defaults, environment: ["CELLDOCK_U60_ENABLED": "1"])
+        var config = store.config
+        config.isEnabled = true
+        // Non-custom endpoint mode: a vanished LAN must trigger the instant
+        // (0ms) disconnected transition instead of waiting for poll failures.
+        config.endpointMode = .ipv4Default
+        store.updateConfig(config)
+
+        let state = U60ReconnectTestState()
+        U60MockURLProtocol.setHandler { request in
+            switch request.url?.path {
+            case "/api/auth/login":
+                return (200, Data(#"{"ok":true,"data":{"token":"tok-reconnect"},"error":null}"#.utf8))
+            case "/api/voice/cell-hub":
+                if state.nextHubIsHealthy() {
+                    return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"wan":{"up":true},"call_seq":1},"error":null}"#.utf8))
+                }
+                return (503, Data(#"{"ok":false,"error":"service unavailable"}"#.utf8))
+            default:
+                return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+            }
+        }
+
+        let session = U60ModemSession(configStore: store)
+        session.clientSessionConfigurationOverride = .u60Mock()
+        var snapshots: [ModemSnapshot] = []
+        var networkStatuses: [CellularNetworkStatus] = []
+        var wanUpStates: [Bool?] = []
+        session.onSnapshot = { snapshots.append($0) }
+        session.onNetworkStatus = { networkStatuses.append($0) }
+        session.onRouterWANUp = { wanUpStates.append($0) }
+        session.start()
+
+        func pumpUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        pumpUntil { snapshots.contains { $0.state == .connected } }
+        check(snapshots.contains { $0.state == .connected }, "reconnect test: baseline connected")
+        pumpUntil { wanUpStates.contains { $0 == true } }
+        check(wanUpStates.contains { $0 == true }, "reconnect test: router WAN up published while connected")
+
+        // (a) LAN interface gone: instant transition to disconnected with all
+        // router/network callbacks cleared.
+        state.failForever = true
+        session.handleSystemNetworkChange(lanOverride: (hasUsableLANInterface: false, signature: ""))
+        pumpUntil(1) { snapshots.last?.state == .disconnected }
+        checkEqual(
+            snapshots.last?.state, .disconnected,
+            "LAN loss flips the snapshot to .disconnected immediately (0ms)"
+        )
+        pumpUntil(1) { networkStatuses.last == CellularNetworkStatus() && wanUpStates.last == .some(nil) }
+        checkEqual(
+            networkStatuses.last, CellularNetworkStatus(),
+            "LAN loss publishes an empty CellularNetworkStatus"
+        )
+        check(
+            wanUpStates.last == .some(nil),
+            "LAN loss publishes router WAN up = nil"
+        )
+
+        // (b) Network returns and the router answers again: fast reconnect.
+        state.failForever = false
+        pumpUntil(3) { snapshots.last?.state == .connected }
+        checkEqual(snapshots.last?.state, .connected, "session reconnects once the router answers 200 again")
+
+        // (b2) Wi‑Fi switched to a new network (signature change) and the new
+        // path is dead: the very first fast-probe failure disconnects.
+        state.failForever = true
+        session.handleSystemNetworkChange(
+            lanOverride: (hasUsableLANInterface: true, signature: "en0:192.168.31.50|")
+        )
+        pumpUntil(1.5) { snapshots.last?.state == .disconnected }
+        checkEqual(
+            snapshots.last?.state, .disconnected,
+            "first fast-probe failure after a network-signature change disconnects within 1.5s"
+        )
+        state.failForever = false
+        pumpUntil(3) { snapshots.last?.state == .connected }
+        checkEqual(
+            snapshots.last?.state, .connected,
+            "session recovers to .connected when the mock answers 200 again"
+        )
+
+        // (c) Steady-state resilience without handleSystemNetworkChange:
+        // one transient 503 keeps .connected; a 2nd consecutive failure
+        // transitions to .disconnected.
+        let hubCountBeforeTransient = state.hubCount
+        state.setTransientFailures(1)
+        pumpUntil(3) { state.hubCount >= hubCountBeforeTransient + 1 }
+        check(
+            state.hubCount >= hubCountBeforeTransient + 1,
+            "transient-failure poll processed"
+        )
+        checkEqual(
+            snapshots.last?.state, .connected,
+            "a single transient 503 keeps the session .connected"
+        )
+        state.failForever = true
+        pumpUntil(3) { snapshots.last?.state == .disconnected }
+        checkEqual(
+            snapshots.last?.state, .disconnected,
+            "the 2nd consecutive poll failure transitions to .disconnected"
+        )
+
+        var shutdownDone = false
+        session.shutdown { _ in shutdownDone = true }
+        pumpUntil(5) { shutdownDone }
+        check(shutdownDone, "reconnect test session shuts down")
+        U60MockURLProtocol.clearHandler()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")
