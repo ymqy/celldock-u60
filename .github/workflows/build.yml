@@ -52,14 +52,13 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: ThirdParty/vowifi-go/go.mod
+          cache: false
 
-      - name: Cache SwiftPM artifacts and Go modules
+      - name: Cache SwiftPM artifacts
         uses: actions/cache@v4
         with:
-          path: |
-            .build/artifacts
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-celldock-${{ hashFiles('Package.resolved', 'ThirdParty/vowifi-go/go.sum') }}
+          path: .build/artifacts
+          key: ${{ runner.os }}-celldock-${{ hashFiles('Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-celldock-
 

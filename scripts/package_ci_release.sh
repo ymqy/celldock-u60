@@ -33,16 +33,16 @@ if [[ -z "${SDKROOT:-}" \
   export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
 fi
 SDK_BUILD_FLAGS=()
-XCRUN_SDK_ARGS=()
+SWIFT_SDK_ARGS=()
 if [[ -n "${SDKROOT:-}" ]]; then
   SDK_BUILD_FLAGS=(
     -Xswiftc -sdk -Xswiftc "$SDKROOT"
     -Xcc -isysroot -Xcc "$SDKROOT"
   )
-  XCRUN_SDK_ARGS=(--sdk "$SDKROOT")
+  SWIFT_SDK_ARGS=(-sdk "$SDKROOT")
 fi
 
-MACOS_SDK_VERSION="$(xcrun ${XCRUN_SDK_ARGS[@]+"${XCRUN_SDK_ARGS[@]}"} --sdk macosx --show-sdk-version)"
+MACOS_SDK_VERSION="$(xcrun --sdk "${SDKROOT:-macosx}" --show-sdk-version)"
 [[ "$MACOS_SDK_VERSION" == <->.<->(|.<->) ]] || {
   print -u2 "Could not determine the installed macOS SDK version: $MACOS_SDK_VERSION"
   exit 1
@@ -114,7 +114,7 @@ find "$STAGE_APP/Contents/Resources" -name '*.strings' -exec /usr/bin/plutil -co
 mkdir -p "$STAGE_APP/Contents/Resources/Sounds"
 cp "$ROOT/Resources/Sounds/"* "$STAGE_APP/Contents/Resources/Sounds/"
 if [[ -d "$ROOT/Resources/ModuleVoice" ]]; then
-  xcrun ${XCRUN_SDK_ARGS[@]+"${XCRUN_SDK_ARGS[@]}"} swift \
+  xcrun swift ${SWIFT_SDK_ARGS[@]+"${SWIFT_SDK_ARGS[@]}"} \
     "$ROOT/scripts/build_module_voice_payload.swift" \
     "$ROOT/Resources/ModuleVoice" \
     "$STAGE_APP/Contents/Resources/ModuleVoice.payload" >/dev/null
@@ -270,7 +270,7 @@ hdiutil create -volname "CellDock" -srcfolder "$STAGE_DIR/dmg" -ov -format UDZO 
 
 if [[ -n "${CELLDOCK_UPDATE_ED25519_KEY:-}" ]]; then
   ZIP_SHA256="$(awk '$2 == "CellDock-macOS-universal.zip" { print $1 }' "$DIST_DIR/SHA256SUMS.txt")"
-  ZIP_SIGNATURE="$(xcrun ${XCRUN_SDK_ARGS[@]+"${XCRUN_SDK_ARGS[@]}"} swift \
+  ZIP_SIGNATURE="$(xcrun swift ${SWIFT_SDK_ARGS[@]+"${SWIFT_SDK_ARGS[@]}"} \
     "$ROOT/scripts/sign_ed25519.swift" "$ZIP")"
   cat > "$DIST_DIR/release-manifest.json" <<JSON
 {

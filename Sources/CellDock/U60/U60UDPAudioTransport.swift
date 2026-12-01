@@ -428,8 +428,8 @@ final class U60UDPAudioTransport: @unchecked Sendable {
                 sendPacket(type: .hello, payload: Data(), key: key)
             }
 
-            let muted = stateLock.withLock { mutedFlag }
-            let micAvailable = stateLock.withLock { micAvailable }
+            let muted = stateLock.withLock { self.mutedFlag }
+            let micAvailable = stateLock.withLock { self.micAvailable }
             let pcm = takeUplinkFrame()
             let silence = !micAvailable || muted || pcm == nil
 
