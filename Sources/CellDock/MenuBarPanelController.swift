@@ -608,8 +608,9 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         case .recovering: dataStatus = L10n.tr("蜂窝数据恢复中")
         case .failed: dataStatus = L10n.tr("蜂窝数据异常")
         }
-        if let signal = statusModem.signalDBm {
-            return "\(statusModem.operatorName ?? L10n.tr("蜂窝网络")) · \(signal) dBm · \(dataStatus)"
+        if statusModem.signalDBm != nil || statusModem.signalBars > 0 {
+            let signalText = L10n.tr("信号 %lld 格", Int64(statusModem.signalBars))
+            return "\(statusModem.operatorName ?? L10n.tr("蜂窝网络")) · \(signalText) · \(dataStatus)"
         }
         return L10n.tr("CellDock：模块已连接 · %@", dataStatus)
     }

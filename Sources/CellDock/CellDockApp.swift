@@ -16,6 +16,9 @@ struct CellDockApp: App {
         AppIdentityMigration.migratePreferencesIfNeeded()
         runtime.appState.start()
         appDelegate.configure(appState: runtime.appState)
+        SettingsSceneWindowRegistry.shared.onReopenSettings = { [weak appState = runtime.appState] in
+            appState?.showPhoneWindow(section: .settings)
+        }
     }
 
     var body: some Scene {
@@ -142,19 +145,34 @@ private struct CellDockCommands: Commands {
 }
 
 @MainActor
-final class SettingsSceneWindowRegistry {
+final class SettingsSceneWindowRegistry: NSObject, NSWindowDelegate {
     static let shared = SettingsSceneWindowRegistry()
 
     private weak var window: NSWindow?
+    var onReopenSettings: (() -> Void)?
 
-    private init() {}
+    private override init() {
+        super.init()
+    }
 
     func register(_ window: NSWindow?) {
         self.window = window
+        window?.delegate = self
     }
 
     func orderOut() {
         window?.orderOut(nil)
+        // Release the SwiftUI hosting view so the hidden placeholder Settings window runs zero
+        // layout or constraint passes in the background.
+        window?.contentViewController = nil
+        window?.contentView = nil
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        onReopenSettings?()
+        DispatchQueue.main.async {
+            self.orderOut()
+        }
     }
 }
 
