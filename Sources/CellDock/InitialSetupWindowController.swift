@@ -30,6 +30,11 @@ final class InitialSetupWindowController: NSObject, NSWindowDelegate {
         window?.isVisible == true
     }
 
+    var isUnoccluded: Bool {
+        guard let window, window.isVisible, !window.isMiniaturized else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
     private override init() {
         super.init()
     }

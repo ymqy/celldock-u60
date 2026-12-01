@@ -565,6 +565,13 @@ final class U60ModemSession: CellularModemSessionProtocol {
         pollSleepTask = nil
     }
 
+    /// Wakes an idle/background sleep when a window or panel becomes visible
+    /// on screen so foreground cadence resumes immediately without dropping caches.
+    func wakeForVisibleUI() {
+        guard started else { return }
+        wakePollLoop()
+    }
+
     // MARK: system network observation
 
     private func startNetworkObserver() {

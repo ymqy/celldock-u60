@@ -704,6 +704,9 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
 
     private func showPanel() {
         appState.isMenuBarPanelPresented = true
+        if appState.u60ConfigStore.config.isEnabled {
+            appState.u60Session.wakeForVisibleUI()
+        }
         let panel = ensurePanel()
         positionPanel(panel)
         panel.alphaValue = 1

@@ -28,6 +28,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window?.isVisible == true
     }
 
+    var isUnoccluded: Bool {
+        guard let window, window.isVisible, !window.isMiniaturized else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
     func configure(appState: AppState) {
         self.appState = appState
     }

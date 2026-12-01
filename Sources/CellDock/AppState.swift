@@ -312,6 +312,22 @@ final class AppState: ObservableObject {
                 self?.showStandaloneSettings()
             }
         }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let window = notification.object as? NSWindow,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  window.occlusionState.contains(.visible) else {
+                return
+            }
+            Task { @MainActor in
+                guard let self, self.u60ConfigStore.config.isEnabled else { return }
+                self.u60Session.wakeForVisibleUI()
+            }
+        }
     }
 
     var unreadCount: Int {
@@ -912,10 +928,10 @@ final class AppState: ObservableObject {
         u60Session.isUIActiveProvider = { [weak self] in
             guard let self else { return false }
             return self.isMenuBarPanelPresented ||
-                MainWindowController.shared.isVisible ||
-                CommunicationWindowController.shared.hasVisibleWindows ||
-                StandaloneFlowWindowController.shared.hasVisibleWindows ||
-                InitialSetupWindowController.shared.isVisible
+                MainWindowController.shared.isUnoccluded ||
+                CommunicationWindowController.shared.hasUnoccludedWindows ||
+                StandaloneFlowWindowController.shared.hasUnoccludedWindows ||
+                InitialSetupWindowController.shared.isUnoccluded
         }
         u60Session.onRouterThroughput = { [weak self] throughput in
             if self?.u60RouterThroughput != throughput {

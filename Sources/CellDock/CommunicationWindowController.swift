@@ -159,6 +159,12 @@ final class CommunicationWindowController: NSObject, NSWindowDelegate {
         windows.values.contains(where: \.isVisible)
     }
 
+    var hasUnoccludedWindows: Bool {
+        windows.values.contains { window in
+            window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
+    }
+
     func configure(appState: AppState) {
         self.appState = appState
         phoneModel.onCallPresentationChange = { [weak self] in
