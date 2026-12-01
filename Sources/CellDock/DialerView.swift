@@ -28,6 +28,11 @@ struct DialerView: View {
             }
             .scrollIndicators(.never)
         }
+        .overlay(alignment: .top) {
+            Color.clear
+                .frame(height: 28)
+                .communicationWindowDragOverlay()
+        }
         .onAppear {
             numberFocused = model.dialNumber.isEmpty
         }

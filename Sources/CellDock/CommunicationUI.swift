@@ -114,6 +114,30 @@ private final class DraggableSidebarVisualEffectView: NSVisualEffectView {
     override var mouseDownCanMoveWindow: Bool { true }
 }
 
+/// AppKit drag handle for non-SwiftUI-Scene `NSWindow` chrome. Unlike
+/// `WindowDragGesture()` (which stops working below the 28pt title bar inside
+/// a standalone `NSHostingController`), `window?.performDrag(with:)` drags the
+/// window reliably from any header or spacer region.
+private final class AppKitWindowDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+private struct AppKitWindowDragRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        AppKitWindowDragView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
 private struct CommunicationSidebarMaterial: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let effectView = DraggableSidebarVisualEffectView()
@@ -162,6 +186,12 @@ private struct CommunicationSidebarColumnModifier: ViewModifier {
                         .opacity(backgroundFillOpacity)
                 }
                 .ignoresSafeArea(edges: .vertical)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .top) {
+                Color.clear
+                    .frame(height: 12)
+                    .communicationWindowDragOverlay()
             }
     }
 }
@@ -230,22 +260,23 @@ private struct CommunicationModuleFloatingCard: View {
 }
 
 extension View {
-    /// Adds a transparent background layer that drags the window, so headers
-    /// and other empty regions behave like real title-bar space. Interactive
-    /// controls stacked on top keep priority because this lives in
-    /// `background`. Falls back to the sidebar material's
-    /// `mouseDownCanMoveWindow` on macOS 14.
-    @ViewBuilder
+    /// Places an AppKit drag handler behind interactive rows (`HStack` with
+    /// buttons / text fields) so empty background space and padding drag the
+    /// window without swallowing button clicks or field focus.
     func communicationWindowDragRegion() -> some View {
-        if #available(macOS 15.0, *) {
-            background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(WindowDragGesture())
-                    .allowsWindowActivationEvents(true)
-            }
-        } else {
-            self
+        background {
+            AppKitWindowDragRepresentable()
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// Places a transparent AppKit drag handler directly over non-interactive
+    /// chrome (titles, subtitles, spacers, top strips) so dragging text itself
+    /// moves the `NSWindow`. Never wrap `Button` or `TextField` in this overlay.
+    func communicationWindowDragOverlay() -> some View {
+        overlay {
+            AppKitWindowDragRepresentable()
+                .accessibilityHidden(true)
         }
     }
 

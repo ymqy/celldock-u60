@@ -2002,3 +2002,4 @@
 "等待连接 ZTE U60 Pro" = "En attente du ZTE U60 Pro";
 "正在恢复网关连接" = "Reconnexion à la passerelle";
 "网关连接异常" = "Erreur de liaison passerelle";
+"未连接其他网络，本机与路由器上网仍走此蜂窝网" = "Aucun autre réseau connecté ; le trafic du Mac et du routeur passe par ce réseau cellulaire";

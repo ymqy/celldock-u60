@@ -299,6 +299,7 @@ struct U60AudioDescriptor: Decodable, Equatable {
 struct U60AudioStatus: Decodable, Equatable {
     var running: Bool
     var port: UInt16?
+    var key: String?
     var client_connected: Bool?
     var odu_pid: Int32?
 
@@ -306,12 +307,19 @@ struct U60AudioStatus: Decodable, Equatable {
     // `client_connected` or as `active` / `has_client` depending on firmware
     // generation; accept both spellings, preferring the former when present.
     private enum CodingKeys: String, CodingKey {
-        case running, active, port, client_connected, has_client, odu_pid
+        case running, active, port, key, client_connected, has_client, odu_pid
     }
 
-    init(running: Bool, port: UInt16? = nil, client_connected: Bool? = nil, odu_pid: Int32? = nil) {
+    init(
+        running: Bool,
+        port: UInt16? = nil,
+        key: String? = nil,
+        client_connected: Bool? = nil,
+        odu_pid: Int32? = nil
+    ) {
         self.running = running
         self.port = port
+        self.key = key
         self.client_connected = client_connected
         self.odu_pid = odu_pid
     }
@@ -328,6 +336,7 @@ struct U60AudioStatus: Decodable, Equatable {
         if let value = try? container.decode(UInt16.self, forKey: .port) { port = value }
         else if let value = try? container.decode(Int.self, forKey: .port) { port = UInt16(clamping: max(0, value)) }
         else { port = nil }
+        key = try? container.decodeIfPresent(String.self, forKey: .key) ?? nil
         if let value = try? container.decode(Bool.self, forKey: .client_connected) {
             client_connected = value
         } else if let value = try? container.decode(Bool.self, forKey: .has_client) {

@@ -325,32 +325,35 @@ private struct MessageThreadView: View {
 
     private var threadHeader: some View {
         HStack(spacing: 10) {
-            ContactFaceAvatar(
-                address: conversation.address,
-                size: AppMetrics.Avatar.header
-            )
+            HStack(spacing: 10) {
+                ContactFaceAvatar(
+                    address: conversation.address,
+                    size: AppMetrics.Avatar.header
+                )
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: presentedIdentity)
-                    .font(.appHeadline)
-                    .lineLimit(1)
-                if contactName != nil {
-                    Text(verbatim: appState.privacyPresentation.phoneNumber(conversation.address))
-                        .font(.appCaption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: presentedIdentity)
+                        .font(.appHeadline)
                         .lineLimit(1)
+                    if contactName != nil {
+                        Text(verbatim: appState.privacyPresentation.phoneNumber(conversation.address))
+                            .font(.appCaption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    ForEach(conversation.lines.prefix(3).map { resolver.appearance(for: $0) }) { line in
+                        LineChip(appearance: line)
+                    }
                 }
             }
-            .layoutPriority(1)
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 6) {
-                ForEach(conversation.lines.prefix(3).map { resolver.appearance(for: $0) }) { line in
-                    LineChip(appearance: line)
-                }
-            }
+            .communicationWindowDragOverlay()
 
             if SMSPDUEncoder.isValidDestination(conversation.address) {
                 Button {

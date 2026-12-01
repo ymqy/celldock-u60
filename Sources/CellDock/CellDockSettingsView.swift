@@ -141,7 +141,7 @@ struct CellDockSettingsView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 14)
-                    .communicationWindowDragRegion()
+                    .communicationWindowDragOverlay()
 
                     settingsSidebarGroup(
                         L10n.tr("偏好设置"),

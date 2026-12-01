@@ -214,6 +214,15 @@ final class U60UDPAudioTransport: @unchecked Sendable {
 
     func setMuted(_ muted: Bool) { stateLock.withLock { mutedFlag = muted } }
 
+    func matchesActiveSession(host: String, port: UInt16, key: [UInt8]) -> Bool {
+        stateLock.withLock {
+            guard runningFlag, let activeEndpoint else { return false }
+            return activeEndpoint.host == host
+                && activeEndpoint.port == port
+                && activeEndpoint.key == key
+        }
+    }
+
     // MARK: start / stop
 
     func start(host: String, port: UInt16, key: [UInt8], completion: @escaping (Result<Void, Error>) -> Void) {
@@ -401,6 +410,7 @@ final class U60UDPAudioTransport: @unchecked Sendable {
 
         let frameInterval: UInt64 = 20_000_000 // 20 ms
         var nextDeadline = DispatchTime.now().uptimeNanoseconds + frameInterval
+        var tickCount: UInt64 = 0
 
         while isRunning {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -410,6 +420,12 @@ final class U60UDPAudioTransport: @unchecked Sendable {
             nextDeadline += frameInterval
             if nextDeadline < DispatchTime.now().uptimeNanoseconds {
                 nextDeadline = DispatchTime.now().uptimeNanoseconds + frameInterval
+            }
+
+            tickCount &+= 1
+            if tickCount % 50 == 0 {
+                // Keep router client registration alive across transient packet drops.
+                sendPacket(type: .hello, payload: Data(), key: key)
             }
 
             let muted = stateLock.withLock { mutedFlag }

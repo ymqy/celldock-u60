@@ -59,6 +59,11 @@ struct ActiveCallView: View {
                 )
             }
         }
+        .overlay(alignment: .top) {
+            Color.clear
+                .frame(height: InCallLayout.topMargin)
+                .communicationWindowDragOverlay()
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(callAnimation, value: keypadVisible)
         .animation(phaseAnimation, value: appState.call.phase)

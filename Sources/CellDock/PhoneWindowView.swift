@@ -534,12 +534,23 @@ private struct CommunicationRailView: View {
     @Namespace private var selectionNamespace
 
     var body: some View {
-        VStack(spacing: 12) {
-            railButton(.messages, icon: .messages)
-            railButton(.recents, icon: .recents)
-            railButton(.recordings, icon: .recordings)
-            railButton(.proxy, icon: .proxy)
-            Spacer()
+        VStack(spacing: 0) {
+            Color.clear
+                .frame(height: 46)
+                .frame(maxWidth: .infinity)
+                .communicationWindowDragOverlay()
+
+            VStack(spacing: 12) {
+                railButton(.messages, icon: .messages)
+                railButton(.recents, icon: .recents)
+                railButton(.recordings, icon: .recordings)
+                railButton(.proxy, icon: .proxy)
+            }
+
+            Spacer(minLength: 0)
+                .frame(maxWidth: .infinity)
+                .communicationWindowDragOverlay()
+
             if appState.isPresentationPrivacyEnabled {
                 Image(systemName: "checkmark.shield.fill")
                     .font(.appSymbol(.button, weight: .semibold))
@@ -547,13 +558,21 @@ private struct CommunicationRailView: View {
                     .frame(width: 44, height: 28)
                     .help(L10n.tr("演示隐私保护已开启"))
                     .accessibilityLabel(L10n.tr("演示隐私保护已开启"))
+                    .padding(.bottom, 12)
+                    .communicationWindowDragOverlay()
             }
-            railButton(.sim, icon: .sim)
-            railButton(.settings, icon: .settings)
+
+            VStack(spacing: 12) {
+                railButton(.sim, icon: .sim)
+                railButton(.settings, icon: .settings)
+            }
+
+            Color.clear
+                .frame(height: 18)
+                .frame(maxWidth: .infinity)
+                .communicationWindowDragOverlay()
         }
         .padding(.horizontal, 10)
-        .padding(.top, 46)
-        .padding(.bottom, 18)
         .frame(width: CommunicationUI.railWidth)
         .frame(maxHeight: .infinity)
         .communicationSidebarMaterial()

@@ -262,6 +262,15 @@ final class U60ModemSession: CellularModemSessionProtocol {
     /// After a local hang-up, stale `cell-hub` snapshots in flight (or a line
     /// still `releasing`) must not bounce the call UI back open.
     private var hangupSuppressUntil: Date = .distantPast
+    /// Whether the locally hung-up call was still ringing `.incoming` (if so,
+    /// keep suppressing incoming lines during `hangupSuppressUntil` so the
+    /// rejected call does not flash back open while AT+CHUP settles).
+    private var hungUpIncomingCall = false
+    /// Monotonic counter incremented on every dial / answer / hangUp so stale
+    /// in-flight async bridge starts or stops never affect a newer call.
+    private var callActionGeneration: UInt64 = 0
+    /// Prevents overlapping `startAudioBridge()` requests across rapid polls.
+    private var isStartingAudioBridge = false
     /// After a local answer, keep showing `.active` while the router's line
     /// state catches up from `incoming`/`waiting`.
     private var answeredGraceUntil: Date = .distantPast
@@ -489,14 +498,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private func updateCallState(calls: [U60VoiceCallItem], baseURL: URL, payload: U60CellHubPayload) {
         var calls = calls
         if Date() < hangupSuppressUntil {
-            if calls.isEmpty {
-                // The router agrees the call is gone; suppression is done.
-                hangupSuppressUntil = .distantPast
-            } else {
-                // A stale snapshot in flight (or a line still `releasing`)
-                // must not reopen the just-hung-up call UI.
-                calls = []
+            // Keep suppressing stale in-flight polls and post-CHUP `releasing`/lingering
+            // call entries for the full suppression window; only let a brand-new
+            // incoming call ring through if no call was incoming when we hung up.
+            calls = calls.filter { item in
+                let phase = U60SnapshotMapper.makeCallPhase(from: item.state)
+                return phase == .incoming && !hungUpIncomingCall
             }
+        }
+        if currentCallPhase == .idle {
+            // A stray `releasing` line from baseband teardown never opens the call UI from idle.
+            calls = calls.filter { U60SnapshotMapper.makeCallPhase(from: $0.state) != .ending }
         }
         // Pick the most relevant call.
         let sorted = calls.sorted { $0.index < $1.index }
@@ -570,20 +582,59 @@ final class U60ModemSession: CellularModemSessionProtocol {
     // MARK: audio
 
     private func maybeStartAudio(baseURL: URL, payload: U60CellHubPayload) {
-        guard !audioTransport.isRunning else { return }
+        let targetURL = currentAudioBaseURL ?? baseURL
+        guard let host = U60TextCodec.extractHost(from: targetURL) else { return }
+
+        if payload.audio?.running == true,
+           let keyHex = payload.audio?.key,
+           let keyBytes = U60AudioDescriptor.parseHex16(keyHex) {
+            let port = payload.audio?.port ?? audioDescriptor?.port ?? 9091
+            if audioTransport.matchesActiveSession(host: host, port: port, key: keyBytes) {
+                return
+            }
+            let descriptor = U60AudioDescriptor(
+                port: port,
+                key: keyHex,
+                codec: "pcmu",
+                sample_rate: 8000,
+                frame_ms: 20
+            )
+            audioDescriptor = descriptor
+            currentAudioBaseURL = targetURL
+            startAudioTransport(descriptor: descriptor, baseURL: targetURL)
+            return
+        }
+
+        if payload.audio?.running == false {
+            if audioTransport.isRunning {
+                audioTransport.stop { }
+                audioDescriptor = nil
+            }
+        } else if audioTransport.isRunning {
+            return
+        }
+
+        if payload.audio == nil,
+           let descriptor = audioDescriptor,
+           descriptor.keyBytes != nil {
+            startAudioTransport(descriptor: descriptor, baseURL: targetURL)
+            return
+        }
+
+        guard !isStartingAudioBridge else { return }
+        isStartingAudioBridge = true
+        let generation = callActionGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var descriptor = self.audioDescriptor
-            if descriptor == nil || descriptor?.keyBytes == nil {
-                // Router audio-bridge state says running; start if we have no key.
-                if let started = try? await self.client?.startAudioBridge() {
-                    descriptor = started.descriptor
-                    self.audioDescriptor = started.descriptor
-                    self.currentAudioBaseURL = started.baseURL
-                }
+            defer { self.isStartingAudioBridge = false }
+            guard let started = try? await self.client?.startAudioBridge(),
+                  self.callActionGeneration == generation,
+                  self.currentCallPhase == .active else {
+                return
             }
-            guard let descriptor else { return }
-            self.startAudioTransport(descriptor: descriptor, baseURL: self.currentAudioBaseURL ?? baseURL)
+            self.audioDescriptor = started.descriptor
+            self.currentAudioBaseURL = started.baseURL
+            self.startAudioTransport(descriptor: started.descriptor, baseURL: started.baseURL)
         }
     }
 
@@ -609,7 +660,15 @@ final class U60ModemSession: CellularModemSessionProtocol {
         currentAudioBaseURL = nil
         publishCallSnapshot(makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
         if sendRemoteStop {
-            Task { @MainActor [weak self] in await self?.stopAudioBridgeQuietly() }
+            let generation = callActionGeneration
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.callActionGeneration == generation,
+                      self.currentCallPhase == .idle else {
+                    return
+                }
+                await self.stopAudioBridgeQuietly()
+            }
         }
     }
 
@@ -741,7 +800,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
             }
             // 0ms instant dial UI: flip to `.dialing` synchronously before
             // any network round-trip; roll back below if the request fails.
+            self.callActionGeneration &+= 1
+            let generation = self.callActionGeneration
             self.hangupSuppressUntil = .distantPast
+            self.hungUpIncomingCall = false
             self.answeredGraceUntil = .distantPast
             self.dialingGraceUntil = Date().addingTimeInterval(6.0)
             self.lastCallActivityAt = Date()
@@ -753,6 +815,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.wakePollLoop()
             do {
                 let result = try await client.dial(number: number)
+                guard self.callActionGeneration == generation else {
+                    DispatchQueue.main.async { completion(.success(nil)) }
+                    return
+                }
                 self.audioDescriptor = result.descriptor
                 self.currentAudioBaseURL = result.baseURL
                 self.lastBaseURL = result.baseURL
@@ -763,12 +829,14 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 self.wakePollLoop()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
-                self.dialingGraceUntil = .distantPast
-                self.currentCallPhase = .idle
-                self.currentCallDirection = nil
-                self.currentCallNumber = nil
-                self.currentCallStartedAt = nil
-                self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
+                if self.callActionGeneration == generation {
+                    self.dialingGraceUntil = .distantPast
+                    self.currentCallPhase = .idle
+                    self.currentCallDirection = nil
+                    self.currentCallNumber = nil
+                    self.currentCallStartedAt = nil
+                    self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
+                }
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
@@ -780,12 +848,16 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.failure("U60 session unavailable")) }
                 return
             }
+            self.callActionGeneration &+= 1
+            let generation = self.callActionGeneration
             self.lastCallActivityAt = Date()
             // Flip locally to active immediately so the Answer button responds
             // with zero network wait; revert or reconcile on failure.
             let previousPhase = self.currentCallPhase
             let previousDirection = self.currentCallDirection
             let previousStartedAt = self.currentCallStartedAt
+            self.hangupSuppressUntil = .distantPast
+            self.hungUpIncomingCall = false
             self.currentCallPhase = .active
             self.currentCallDirection = .incoming
             self.currentCallStartedAt = self.currentCallStartedAt ?? Date()
@@ -806,6 +878,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
             }
             do {
                 let result = try await client.answer()
+                guard self.callActionGeneration == generation else {
+                    DispatchQueue.main.async { completion(.success(nil)) }
+                    return
+                }
                 self.audioDescriptor = result.descriptor
                 self.currentAudioBaseURL = result.baseURL
                 self.lastBaseURL = result.baseURL
@@ -814,8 +890,10 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 self.wakePollLoop()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
-                self.answeredGraceUntil = .distantPast
-                self.wakePollLoop()
+                if self.callActionGeneration == generation {
+                    self.answeredGraceUntil = .distantPast
+                    self.wakePollLoop()
+                }
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
@@ -828,9 +906,13 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 return
             }
             // Tear the call down locally first so the UI reacts instantly;
-            // the remote `hangup` call and the audio-bridge stop follow.
+            // keep full suppression across the teardown window so lingering
+            // `releasing` / active polls cannot reopen the call UI.
+            self.callActionGeneration &+= 1
             self.lastCallActivityAt = Date()
-            self.hangupSuppressUntil = Date().addingTimeInterval(3.0)
+            self.hungUpIncomingCall = (self.currentCallPhase == .incoming)
+            self.hangupSuppressUntil = Date().addingTimeInterval(2.5)
+            self.dialingGraceUntil = .distantPast
             self.answeredGraceUntil = .distantPast
             self.currentCallPhase = .idle
             self.currentCallNumber = nil
@@ -839,17 +921,15 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.stopAudio(sendRemoteStop: false)
             self.wakePollLoop()
             guard let client = self.ensureClient() else {
-                await self.stopAudioBridgeQuietly()
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }
                 return
             }
             do {
                 try await client.hangup()
-                await self.stopAudioBridgeQuietly()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
-                // Even on a transient error the local UDP transport is
-                // already stopped; the next poll restores the true state.
+                // Router hangup stops the bridge itself; if the HTTP call
+                // failed transiently, clean up remotely as best-effort.
                 await self.stopAudioBridgeQuietly()
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }

@@ -201,15 +201,18 @@ struct SIMManagementView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("SIM 管理")
-                        .font(.appTitle)
-                    Text(L10n.tr("%lld 个模组已连接", Int64(connectedModuleCount)))
-                        .font(.appCallout)
-                        .foregroundStyle(.secondary)
-                }
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("SIM 管理")
+                            .font(.appTitle)
+                        Text(L10n.tr("%lld 个模组已连接", Int64(connectedModuleCount)))
+                            .font(.appCallout)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Spacer()
+                    Spacer(minLength: 0)
+                }
+                .communicationWindowDragOverlay()
 
                 Button {
                     appState.refresh()
@@ -315,6 +318,11 @@ struct SIMManagementView: View {
                     }
                     .scrollContentBackground(.hidden)
                     .background(Color.clear)
+                    .overlay(alignment: .top) {
+                        Color.clear
+                            .frame(height: 22)
+                            .communicationWindowDragOverlay()
+                    }
                 }
             } else {
                 ContentUnavailableView(
@@ -523,7 +531,7 @@ struct SIMManagementView: View {
                 }
             }
         }
-        .communicationWindowDragRegion()
+        .communicationWindowDragOverlay()
         .accessibilityElement(children: .combine)
         .accessibilityLabel(selectedModule?.accessibilitySummary ?? L10n.tr("模组详情"))
     }
@@ -641,9 +649,19 @@ struct SIMManagementView: View {
 
     private var u60ConnectionValue: String {
         if let bsd = selectedNetwork.bsdName, !bsd.isEmpty {
-            return "\(bsd) · ZTE U60 Pro"
+            return "\(bsd) · U60 Pro"
         }
         return "ZTE U60 Pro"
+    }
+
+    private var overviewCellularNetworkModeDetailText: String {
+        if isU60WirelessModule,
+           overviewCellularNetworkMode == .standby,
+           selectedNetwork.higherPriorityServiceName == nil,
+           selectedNetwork.isEnabled {
+            return L10n.tr("未连接其他网络，本机与路由器上网仍走此蜂窝网")
+        }
+        return overviewCellularNetworkMode.localizedDetail
     }
 
     private var u60LinkModeText: String {
@@ -1018,7 +1036,7 @@ struct SIMManagementView: View {
                 )
                 .accessibilityIdentifier("SIMManagementOverviewCellularNetworkModeMenu")
 
-                Text(overviewCellularNetworkMode.localizedDetail)
+                Text(overviewCellularNetworkModeDetailText)
                     .font(.appCaption)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -1096,7 +1114,7 @@ struct SIMManagementView: View {
                     .accessibilityIdentifier("SIMManagementOverviewCellularNetworkModeMenu")
                 }
 
-                Text(overviewCellularNetworkMode.localizedDetail)
+                Text(overviewCellularNetworkModeDetailText)
                     .font(.appCaption)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)

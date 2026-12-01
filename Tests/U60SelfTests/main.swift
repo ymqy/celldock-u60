@@ -1213,6 +1213,130 @@ do {
     )
 }
 
+// MARK: - Hangup bounce suppression & audio bridge key recovery (U60ModemSession)
+
+final class U60BounceTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _phase = 0 // 0=active, 1=post-hangup script
+    private var _postHangupHubCount = 0
+
+    func enterPostHangup() {
+        lock.lock()
+        _phase = 1
+        _postHangupHubCount = 0
+        lock.unlock()
+    }
+
+    func nextHubBody() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        if _phase == 0 {
+            return Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[{"index":1,"direction":"mo","state":"active","number":"10000"}],"audio":{"running":false,"port":9091,"key":null},"call_seq":1},"error":null}"#.utf8)
+        }
+        _postHangupHubCount += 1
+        switch _postHangupHubCount {
+        case 1:
+            return Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[],"call_seq":2},"error":null}"#.utf8)
+        case 2:
+            return Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[{"index":1,"direction":"mo","state":"releasing","number":"10000"}],"call_seq":3},"error":null}"#.utf8)
+        case 3:
+            return Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[{"index":1,"direction":"mo","state":"active","number":"10000"}],"call_seq":4},"error":null}"#.utf8)
+        default:
+            return Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[],"call_seq":5},"error":null}"#.utf8)
+        }
+    }
+
+    var postHangupHubCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _postHangupHubCount
+    }
+}
+
+do {
+    let withKey = try JSONDecoder().decode(
+        U60AudioStatus.self,
+        from: Data(#"{"running":true,"port":9091,"key":"00112233445566778899aabbccddeeff","client_connected":true,"odu_pid":1234}"#.utf8)
+    )
+    checkEqual(withKey.running, true, "U60AudioStatus.running decoded")
+    checkEqual(withKey.key, "00112233445566778899aabbccddeeff", "U60AudioStatus.key decoded")
+
+    let suiteName = "com.celldock.u60.bouncetest.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    MainActor.assumeIsolated {
+        let store = U60ConfigStore(defaults: defaults, environment: ["CELLDOCK_U60_ENABLED": "1"])
+        var config = store.config
+        config.isEnabled = true
+        config.endpointMode = .custom
+        config.customBaseURL = "http://u60.mock.localhost:53112"
+        store.updateConfig(config)
+
+        let state = U60BounceTestState()
+        U60MockURLProtocol.setHandler { request in
+            switch request.url?.path {
+            case "/api/auth/login":
+                return (200, Data(#"{"ok":true,"data":{"token":"tok-bounce"},"error":null}"#.utf8))
+            case "/api/voice/cell-hub":
+                return (200, state.nextHubBody())
+            case "/api/voice/audio/start":
+                return (200, Data(#"{"ok":true,"data":{"port":9091,"key":"00112233445566778899aabbccddeeff","codec":"pcmu","sample_rate":8000,"frame_ms":20},"error":null}"#.utf8))
+            case "/api/voice/hangup":
+                state.enterPostHangup()
+                return (200, Data(#"{"ok":true,"data":{"status":"ok"},"error":null}"#.utf8))
+            default:
+                return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+            }
+        }
+
+        let session = U60ModemSession(configStore: store)
+        session.clientSessionConfigurationOverride = .u60Mock()
+        var snapshots: [CallSnapshot] = []
+        session.onCallSnapshot = { snapshots.append($0) }
+        session.start()
+
+        func pumpUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        pumpUntil { snapshots.contains { $0.phase == .active } }
+        check(snapshots.contains { $0.phase == .active }, "active call observed before hangup test")
+
+        pumpUntil {
+            U60MockURLProtocol.recordedRequests().contains { $0.url?.path == "/api/voice/audio/start" }
+        }
+        check(
+            U60MockURLProtocol.recordedRequests().contains { $0.url?.path == "/api/voice/audio/start" },
+            "audio.running=false during active call triggers audio/start recovery"
+        )
+
+        var hangupResult: ModemActionResult?
+        let preHangupCount = snapshots.count
+        session.hangUp { hangupResult = $0 }
+        pumpUntil(5) { hangupResult != nil && state.postHangupHubCount >= 4 }
+        check(hangupResult != nil, "hangUp completed")
+        check(state.postHangupHubCount >= 4, "all 4 post-hangup adversarial polls processed")
+
+        let postHangupPhases = snapshots.dropFirst(preHangupCount).map(\.phase)
+        check(!postHangupPhases.isEmpty, "post-hangup snapshot emitted")
+        check(
+            postHangupPhases.allSatisfy { $0 == .idle },
+            "no bounce back to ending/active after hangup (phases=\(postHangupPhases))"
+        )
+        let extraAudioStop = U60MockURLProtocol.recordedRequests().filter {
+            $0.url?.path == "/api/voice/audio/stop"
+        }
+        checkEqual(extraAudioStop.count, 0, "hangUp avoids redundant post-hangup audio/stop call")
+
+        var shutdownDone = false
+        session.shutdown { _ in shutdownDone = true }
+        pumpUntil(5) { shutdownDone }
+        check(shutdownDone, "bounce test session shuts down")
+        U60MockURLProtocol.clearHandler()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")

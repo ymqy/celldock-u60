@@ -2005,3 +2005,4 @@
 "等待连接 ZTE U60 Pro" = "Waiting for ZTE U60 Pro";
 "正在恢复网关连接" = "Reconnecting to gateway";
 "网关连接异常" = "Gateway link error";
+"未连接其他网络，本机与路由器上网仍走此蜂窝网" = "No other network connected; Mac and router traffic still uses cellular";

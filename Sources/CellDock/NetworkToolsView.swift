@@ -87,9 +87,12 @@ private struct VoWiFiView: View {
             NetworkToolsTabBar(selection: $networkToolsTab)
 
             HStack {
-                Text(verbatim: L10n.tr("VoWiFi"))
-                    .font(.appTitle)
-                Spacer()
+                HStack(spacing: 0) {
+                    Text(verbatim: L10n.tr("VoWiFi"))
+                        .font(.appTitle)
+                    Spacer(minLength: 0)
+                }
+                .communicationWindowDragOverlay()
                 CommunicationIconActionButton(
                     systemImage: "arrow.clockwise",
                     accessibilityLabel: L10n.tr("重新检测 VoWiFi"),

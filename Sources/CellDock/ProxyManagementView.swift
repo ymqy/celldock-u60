@@ -40,8 +40,11 @@ struct ProxyManagementView: View {
             NetworkToolsTabBar(selection: $networkToolsTab)
 
             HStack {
-                Text(verbatim: L10n.tr("代理")).font(.appTitle)
-                Spacer()
+                HStack(spacing: 0) {
+                    Text(verbatim: L10n.tr("代理")).font(.appTitle)
+                    Spacer(minLength: 0)
+                }
+                .communicationWindowDragOverlay()
                 CommunicationIconActionButton(
                     systemImage: "plus",
                     accessibilityLabel: L10n.tr("新建代理"),
