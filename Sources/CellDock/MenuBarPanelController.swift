@@ -24,6 +24,127 @@ private final class MenuBarHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+private struct StatusItemRenderState: Equatable {
+    var bars: Int
+    var modemState: ModemConnectionState
+    var dataEnabled: Bool
+    var callPhase: CallPhase
+    var unreadMessageCount: Int
+    var missedCallCount: Int
+    var displaysNetworkSpeed: Bool
+    var downloadText: String
+    var uploadText: String
+}
+
+private enum WidthMode: CGFloat, Equatable {
+    case singleIcon = 28
+    case dualBadge = 42
+    case speed = 68
+}
+
+/// A zero-constraint canvas painted inside the NSStatusBarButton.
+///
+/// Reassigning `NSStatusBarButton.image` or `NSStatusItem.length` on every
+/// update invalidates the button's intrinsic content size and triggers
+/// rejected `_CGXPackagesSetWindowConstraints: Invalid window` IPCs on
+/// macOS 26. The button therefore keeps a fixed empty title and no image,
+/// and all dynamic state is drawn here instead.
+private final class StatusItemCanvasView: NSView {
+    var renderState: StatusItemRenderState? {
+        didSet {
+            guard renderState != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
+    override var allowsVibrancy: Bool { true }
+
+    /// Clicks pass straight through to the NSStatusBarButton so the native
+    /// togglePanel action and highlight behavior are preserved.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let state = renderState else { return }
+
+        let iconImage = CellDockStatusItemRenderer.image(
+            bars: state.bars,
+            modemState: state.modemState,
+            dataEnabled: state.dataEnabled,
+            callPhase: state.callPhase,
+            unreadMessageCount: state.unreadMessageCount,
+            missedCallCount: state.missedCallCount,
+            networkThroughput: nil
+        )
+
+        if state.displaysNetworkSpeed {
+            let iconBounds = NSRect(x: 0, y: bounds.midY - 9, width: 20, height: 18)
+            drawTintedTemplateImage(
+                iconImage,
+                in: aspectFitRect(for: iconImage.size, in: iconBounds)
+            )
+
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .right
+            paragraph.lineBreakMode = .byClipping
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: paragraph
+            ]
+            (state.downloadText as NSString).draw(
+                in: NSRect(x: bounds.maxX - 41, y: bounds.midY, width: 41, height: 10),
+                withAttributes: attributes
+            )
+            (state.uploadText as NSString).draw(
+                in: NSRect(x: bounds.maxX - 41, y: bounds.midY - 10, width: 41, height: 10),
+                withAttributes: attributes
+            )
+        } else {
+            let iconBounds = NSRect(x: 0, y: bounds.midY - 9, width: bounds.width, height: 18)
+            drawTintedTemplateImage(
+                iconImage,
+                in: aspectFitRect(for: iconImage.size, in: iconBounds)
+            )
+        }
+    }
+
+    /// Template images carry only an alpha mask; paint them through a
+    /// transparency layer so labelColor tints them correctly for both light
+    /// and dark menu bars, unlike the hardcoded black used offscreen.
+    private func drawTintedTemplateImage(_ image: NSImage, in rect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else {
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            return
+        }
+        context.saveGState()
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+        NSColor.labelColor.setFill()
+        rect.fill(using: .sourceIn)
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+
+    private func aspectFitRect(for sourceSize: NSSize, in bounds: NSRect) -> NSRect {
+        guard sourceSize.width > 0, sourceSize.height > 0 else { return bounds }
+        let scale = min(bounds.width / sourceSize.width, bounds.height / sourceSize.height)
+        let size = NSSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
+        return NSRect(
+            x: bounds.midX - size.width / 2,
+            y: bounds.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+}
+
 final class CellDockMenuPanel: NSPanel {
     var onCancel: (() -> Void)?
     weak var hostingView: NSView?
@@ -55,9 +176,7 @@ final class CellDockMenuPanel: NSPanel {
             return
         }
 
-        resizeLink?.invalidate()
-        resizeLink = nil
-        resizeTarget = nil
+        stopResizeAnimation()
 
         if alphaValue == 0 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             var newFrame = frame
@@ -81,6 +200,12 @@ final class CellDockMenuPanel: NSPanel {
         let link = displayView.displayLink(target: self, selector: #selector(resizeTick(_:)))
         link.add(to: .main, forMode: .common)
         resizeLink = link
+    }
+
+    func stopResizeAnimation() {
+        resizeLink?.invalidate()
+        resizeLink = nil
+        resizeTarget = nil
     }
 
     @objc private func resizeTick(_ link: CADisplayLink) {
@@ -127,6 +252,10 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     private var monitoredNetworkInterface: String?
     private var networkSpeedBaseline: NetworkInterfaceByteCounters?
     private var networkThroughput = NetworkThroughput.zero
+    private var statusItemCanvasView: StatusItemCanvasView?
+    private var lastWidthMode: WidthMode?
+    private var lastStatusDescription: String?
+    private var isStatusItemRefreshScheduled = false
 
     private var isPanelVisible: Bool {
         guard let panel else { return false }
@@ -153,18 +282,14 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         appState.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.refreshStatusItem()
-                }
+                self?.scheduleStatusItemRefresh()
             }
             .store(in: &cancellables)
 
         appState.callHistory.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.refreshStatusItem()
-                }
+                self?.scheduleStatusItemRefresh()
             }
             .store(in: &cancellables)
 
@@ -218,7 +343,20 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         languageObserver = nil
         cancellables.removeAll()
         stopNetworkSpeedMonitoring()
-        panel?.orderOut(nil)
+        appState.isMenuBarPanelPresented = false
+        if let panel {
+            panel.stopResizeAnimation()
+            panel.orderOut(nil)
+            panel.delegate = nil
+            panel.contentView = nil
+            panel.hostingView = nil
+        }
+        panel = nil
+        isPanelWarmed = false
+        statusItemCanvasView = nil
+        lastWidthMode = nil
+        lastStatusDescription = nil
+        isStarted = false
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
         }
@@ -231,7 +369,6 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                 makeStatusItem()
             }
             refreshStatusItem()
-            warmPanel()
         } else {
             stopNetworkSpeedMonitoring()
             closePanel()
@@ -239,16 +376,27 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                 NSStatusBar.system.removeStatusItem(statusItem)
                 self.statusItem = nil
             }
+            statusItemCanvasView = nil
+            lastWidthMode = nil
+            lastStatusDescription = nil
         }
     }
 
     private func makeStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: WidthMode.singleIcon.rawValue)
+        item.button?.title = ""
+        item.button?.image = nil
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
-        item.button?.imagePosition = .imageOnly
-        item.button?.imageScaling = .scaleProportionallyDown
         statusItem = item
+        lastWidthMode = .singleIcon
+        if let button = item.button {
+            let canvasView = StatusItemCanvasView(frame: button.bounds)
+            canvasView.autoresizingMask = [.width, .height]
+            button.addSubview(canvasView)
+            statusItemCanvasView = canvasView
+        }
+        item.length = WidthMode.singleIcon.rawValue
         refreshStatusItem()
     }
 
@@ -260,23 +408,66 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         let displaysCellularData = appState.presentedCellularNetworkingEnabled &&
             statusModule?.id == appState.primaryDataModuleID
         let displaysNetworkSpeed = shouldDisplayNetworkSpeed
-        statusItem?.length = displaysNetworkSpeed ? 68 : NSStatusItem.variableLength
-        button.image = CellDockStatusItemRenderer.image(
+        let callPhase = appState.call.phase
+        let unreadMessageCount = appState.unreadCount
+        let missedCallCount = appState.callHistory.unacknowledgedMissedCallCount
+
+        let widthMode: WidthMode
+        if displaysNetworkSpeed {
+            widthMode = .speed
+        } else if missedCallCount > 0 && unreadMessageCount > 0
+                    && CellDockStatusItemRenderer.callIconName(for: callPhase) == nil {
+            widthMode = .dualBadge
+        } else {
+            widthMode = .singleIcon
+        }
+        if widthMode != lastWidthMode {
+            lastWidthMode = widthMode
+            statusItem?.length = widthMode.rawValue
+        }
+
+        var downloadText = ""
+        var uploadText = ""
+        if displaysNetworkSpeed {
+            let lines = NetworkSpeedFormatter.menuBarLines(networkThroughput)
+            downloadText = lines.download
+            uploadText = lines.upload
+        }
+        let renderState = StatusItemRenderState(
             bars: statusModem.signalBars,
             modemState: statusModem.state,
             dataEnabled: displaysCellularData,
-            callPhase: appState.call.phase,
-            unreadMessageCount: appState.unreadCount,
-            missedCallCount: appState.callHistory.unacknowledgedMissedCallCount,
-            networkThroughput: displaysNetworkSpeed ? networkThroughput : nil
+            callPhase: callPhase,
+            unreadMessageCount: unreadMessageCount,
+            missedCallCount: missedCallCount,
+            displaysNetworkSpeed: displaysNetworkSpeed,
+            downloadText: downloadText,
+            uploadText: uploadText
         )
-        button.title = ""
-        var description = statusDescription
-        if displaysNetworkSpeed {
-            description += "\n" + NetworkSpeedFormatter.detailedText(networkThroughput)
+        if let canvasView = statusItemCanvasView, canvasView.renderState != renderState {
+            canvasView.renderState = renderState
+            canvasView.needsDisplay = true
         }
-        button.toolTip = description
-        button.setAccessibilityLabel(description)
+
+        let description = statusDescription
+        if description != lastStatusDescription {
+            lastStatusDescription = description
+            button.toolTip = description
+            button.setAccessibilityLabel(description)
+        }
+    }
+
+    /// Coalesces bursts of `objectWillChange` emissions into at most one
+    /// canvas redraw per runloop turn.
+    private func scheduleStatusItemRefresh() {
+        guard !isStatusItemRefreshScheduled else { return }
+        isStatusItemRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isStatusItemRefreshScheduled = false
+            guard self.isStarted else { return }
+            self.refreshStatusItem()
+        }
     }
 
     private var shouldDisplayNetworkSpeed: Bool {
@@ -424,10 +615,15 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    private func warmPanel() {
-        let panel = self.panel ?? makePanel()
+    /// Builds the panel lazily on first show so no hidden NSPanel,
+    /// NSGlassEffectView, or NSHostingView exists at launch or while closed.
+    @discardableResult
+    private func ensurePanel() -> CellDockMenuPanel {
+        if let panel {
+            return panel
+        }
+        let panel = makePanel()
         self.panel = panel
-        guard !isPanelWarmed else { return }
         isPanelWarmed = true
 
         let rootView = MenuBarPanelRootView(
@@ -481,6 +677,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         panel.layoutIfNeeded()
         panel.alphaValue = 0
         panel.ignoresMouseEvents = true
+        return panel
     }
 
     @objc private func togglePanel() {
@@ -488,8 +685,8 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
 
     private func showPanel() {
-        warmPanel()
-        guard let panel else { return }
+        appState.isMenuBarPanelPresented = true
+        let panel = ensurePanel()
         positionPanel(panel)
         panel.alphaValue = 1
         panel.ignoresMouseEvents = false
@@ -531,15 +728,23 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
 
     private func closePanel() {
-        guard let panel else { return }
-        let wasVisible = isPanelVisible
+        appState.isMenuBarPanelPresented = false
         statusItem?.button?.highlight(false)
-        panel.ignoresMouseEvents = true
-        panel.alphaValue = 0
-        panel.orderOut(nil)
-        if wasVisible {
-            menuBarPanelLogger.info("Menu bar panel hidden")
+        if let panel {
+            let wasVisible = isPanelVisible
+            panel.ignoresMouseEvents = true
+            panel.alphaValue = 0
+            panel.stopResizeAnimation()
+            panel.orderOut(nil)
+            panel.delegate = nil
+            panel.contentView = nil
+            panel.hostingView = nil
+            if wasVisible {
+                menuBarPanelLogger.info("Menu bar panel hidden")
+            }
         }
+        panel = nil
+        isPanelWarmed = false
         if let globalOutsideClickMonitor {
             NSEvent.removeMonitor(globalOutsideClickMonitor)
             self.globalOutsideClickMonitor = nil
@@ -581,6 +786,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
 
     private func applyContentSize(_ size: NSSize, to panel: CellDockMenuPanel) {
+        guard isPanelVisible, panel.isVisible else { return }
         guard size.width > 0, size.height > 0 else { return }
         let targetSize = limitedPanelSize(size, on: panel)
         panel.lastContentSize = targetSize
@@ -783,7 +989,7 @@ private enum CellDockStatusItemRenderer {
         return image
     }
 
-    private static func callIconName(for phase: CallPhase) -> String? {
+    static func callIconName(for phase: CallPhase) -> String? {
         switch phase {
         case .incoming:
             return "phone.arrow.down.left.fill"
