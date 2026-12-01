@@ -657,8 +657,10 @@ struct SIMManagementView: View {
     private var overviewCellularNetworkModeDetailText: String {
         if isU60WirelessModule,
            overviewCellularNetworkMode == .standby,
-           selectedNetwork.higherPriorityServiceName == nil,
            selectedNetwork.isEnabled {
+            if let higher = selectedNetwork.higherPriorityServiceName, !higher.isEmpty {
+                return L10n.tr("%@优先上网，蜂窝数据保持待命", higher)
+            }
             return L10n.tr("未连接其他网络，本机与路由器上网仍走此蜂窝网")
         }
         return overviewCellularNetworkMode.localizedDetail

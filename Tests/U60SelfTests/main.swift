@@ -1337,6 +1337,121 @@ do {
     }
 }
 
+// MARK: - WAN relay fields decoding
+
+do {
+    let payload = try JSONDecoder().decode(
+        U60CellHubPayload.self,
+        from: Data(#"{"sim":{"ready":true},"wan":{"up":true,"relay_active":true,"relay_mode":"eth","relay_iface":"eth0","eth_carrier":true}}"#.utf8)
+    )
+    checkEqual(payload.wan?.relay_active, true, "wan.relay_active decodes")
+    checkEqual(payload.wan?.relay_mode, "eth", "wan.relay_mode decodes")
+    checkEqual(payload.wan?.relay_iface, "eth0", "wan.relay_iface decodes")
+    checkEqual(payload.wan?.eth_carrier, true, "wan.eth_carrier decodes")
+
+    // Legacy firmware payloads without relay keys keep decoding unchanged.
+    let legacy = try JSONDecoder().decode(
+        U60CellHubPayload.self,
+        from: Data(#"{"wan":{"up":true}}"#.utf8)
+    )
+    checkEqual(legacy.wan?.relay_active, nil, "missing relay_active -> nil")
+    checkEqual(legacy.wan?.relay_mode, nil, "missing relay_mode -> nil")
+    checkEqual(legacy.wan?.relay_iface, nil, "missing relay_iface -> nil")
+    checkEqual(legacy.wan?.eth_carrier, nil, "missing eth_carrier -> nil")
+}
+
+// MARK: - U60NetworkBridge.makeStatus with wired/Wi-Fi relay
+
+do {
+    // The Mac reaches the router over Wi-Fi and that service is system
+    // primary; a router-side wired relay must demote U60 and surface the
+    // relay name as the higher-priority service.
+    let wifiEn0 = U60LocalInterfaceSnapshot(
+        bsdName: "en0",
+        localIPv4: "192.168.1.10",
+        localIPv6: nil,
+        serviceID: "service-wifi",
+        serviceName: "Wi-Fi",
+        higherPriorityServiceName: nil,
+        isPrioritized: true,
+        isDemoted: false,
+        isSystemPrimary: true
+    )
+    let relayWAN = U60WANInfo(
+        up: true, ipv6_up: nil, pending: nil, device: "rmnet0",
+        ipv4_address: "10.0.0.5", ipv6_address: nil,
+        rx_bytes: nil, tx_bytes: nil, rx_speed: nil, tx_speed: nil,
+        relay_active: true, relay_mode: "eth", relay_iface: "eth0", eth_carrier: true
+    )
+    let ethStatus = U60NetworkBridge.makeStatus(mode: .standby, wan: relayWAN, localInterface: wifiEn0)
+    checkEqual(ethStatus.higherPriorityServiceName, L10n.tr("U60 有线中继"), "eth relay surfaces wired relay name")
+    checkEqual(ethStatus.isPrioritized, false, "eth relay demotes prioritization")
+    checkEqual(ethStatus.isDemoted, true, "eth relay marks demoted")
+    checkEqual(ethStatus.isSystemPrimary, false, "eth relay clears system primary")
+
+    var wifiRelayWAN = relayWAN
+    wifiRelayWAN.relay_mode = "wifi"
+    let wifiStatus = U60NetworkBridge.makeStatus(mode: .standby, wan: wifiRelayWAN, localInterface: wifiEn0)
+    checkEqual(wifiStatus.higherPriorityServiceName, L10n.tr("U60 Wi‑Fi 中继"), "wifi relay surfaces Wi-Fi relay name")
+    checkEqual(wifiStatus.isDemoted, true, "wifi relay marks demoted")
+
+    // No relay -> local interface priority fields pass through untouched.
+    let plainWAN = U60WANInfo(
+        up: true, ipv6_up: nil, pending: nil, device: "rmnet0",
+        ipv4_address: nil, ipv6_address: nil,
+        rx_bytes: nil, tx_bytes: nil, rx_speed: nil, tx_speed: nil
+    )
+    let plainStatus = U60NetworkBridge.makeStatus(mode: .standby, wan: plainWAN, localInterface: wifiEn0)
+    checkEqual(plainStatus.higherPriorityServiceName, nil, "no relay keeps nil higher-priority name")
+    checkEqual(plainStatus.isPrioritized, true, "no relay keeps prioritized")
+    checkEqual(plainStatus.isSystemPrimary, true, "no relay keeps system primary")
+}
+
+// MARK: - setWANEnabled prefer_cellular request (URLProtocol mock)
+
+do {
+    let baseURL = URL(string: "http://u60.mock.localhost:53113")!
+    U60MockURLProtocol.setHandler { request in
+        switch request.url?.path {
+        case "/api/auth/login":
+            return (200, Data(#"{"ok":true,"data":{"token":"tok-relay"},"error":null}"#.utf8))
+        case "/api/voice/wan":
+            return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+        default:
+            return (404, Data(#"{"ok":false,"error":"not found"}"#.utf8))
+        }
+    }
+    let client = U60APIClient(
+        candidatesProvider: { [baseURL] },
+        passwordProvider: { "unit-test-secret" },
+        sessionConfiguration: .u60Mock()
+    )
+    let box = U60AsyncBox()
+    runAsyncTest {
+        do {
+            try await client.setWANEnabled(true, preferCellular: true)
+            try await client.setWANEnabled(true, preferCellular: false)
+        } catch {
+            box.error = error
+        }
+    }
+    check(box.error == nil, "setWANEnabled(preferCellular:) succeeds: \(String(describing: box.error))")
+
+    let wanRequests = U60MockURLProtocol.recordedRequests().filter { $0.url?.path == "/api/voice/wan" }
+    checkEqual(wanRequests.count, 2, "two /api/voice/wan requests with prefer_cellular")
+    if wanRequests.count == 2 {
+        let preferred = U60MockURLProtocol.body(of: wanRequests[0])
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        checkEqual(preferred?["enabled"] as? Bool, true, "prefer_cellular body keeps enabled=true")
+        checkEqual(preferred?["prefer_cellular"] as? Bool, true, "preferred mode sends prefer_cellular=true")
+        let standby = U60MockURLProtocol.body(of: wanRequests[1])
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        checkEqual(standby?["enabled"] as? Bool, true, "standby body keeps enabled=true")
+        checkEqual(standby?["prefer_cellular"] as? Bool, false, "standby mode sends prefer_cellular=false")
+    }
+    U60MockURLProtocol.clearHandler()
+}
+
 // MARK: - summary
 
 print("U60SelfTests: \(checks) checks, \(failures) failures")

@@ -2006,3 +2006,9 @@
 "正在恢复网关连接" = "Reconnecting to gateway";
 "网关连接异常" = "Gateway link error";
 "未连接其他网络，本机与路由器上网仍走此蜂窝网" = "No other network connected; Mac and router traffic still uses cellular";
+"U60 有线中继" = "U60 Wired Relay";
+"U60 Wi‑Fi 中继" = "U60 Wi‑Fi Relay";
+"U60 网络中继" = "U60 Network Relay";
+"%@优先上网，蜂窝数据保持待命" = "%@ has priority; cellular data on standby";
+"当前通过 U60 蜂窝上网" = "Online via U60 Cellular";
+"未接入中继或其他宽带" = "No relay or other broadband connected";

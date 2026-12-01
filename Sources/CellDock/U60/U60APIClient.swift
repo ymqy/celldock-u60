@@ -360,6 +360,13 @@ struct U60WANInfo: Decodable, Equatable {
     var tx_bytes: UInt64?
     var rx_speed: Double?
     var tx_speed: Double?
+    // Wired / Wi-Fi relay recognition (newer zte-agent firmware): the router
+    // reports an upstream relay interface that takes over internet access
+    // while the cellular WAN stays on standby.
+    var relay_active: Bool? = nil
+    var relay_mode: String? = nil
+    var relay_iface: String? = nil
+    var eth_carrier: Bool? = nil
 }
 
 struct U60CellHubPayload: Decodable, Equatable {
@@ -902,8 +909,14 @@ actor U60APIClient {
     }
 
     /// Enable or disable the router's cellular WAN data connection.
-    func setWANEnabled(_ enabled: Bool) async throws {
-        let body = try jsonBody(["enabled": enabled])
+    /// `preferCellular` tells the router whether cellular should win over a
+    /// wired/Wi-Fi relay upstream; omitted when `nil`.
+    func setWANEnabled(_ enabled: Bool, preferCellular: Bool? = nil) async throws {
+        var payload: [String: Any] = ["enabled": enabled]
+        if let preferCellular {
+            payload["prefer_cellular"] = preferCellular
+        }
+        let body = try jsonBody(payload)
         try await requestVoid(
             method: "POST", path: "/api/voice/wan", body: body, authenticated: true, timeout: 6.0
         )

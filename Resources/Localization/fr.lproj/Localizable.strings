@@ -2003,3 +2003,9 @@
 "正在恢复网关连接" = "Reconnexion à la passerelle";
 "网关连接异常" = "Erreur de liaison passerelle";
 "未连接其他网络，本机与路由器上网仍走此蜂窝网" = "Aucun autre réseau connecté ; le trafic du Mac et du routeur passe par ce réseau cellulaire";
+"U60 有线中继" = "Relais filaire U60";
+"U60 Wi‑Fi 中继" = "Relais Wi‑Fi U60";
+"U60 网络中继" = "Relais réseau U60";
+"%@优先上网，蜂窝数据保持待命" = "%@ prioritaire ; données cellulaires en veille";
+"当前通过 U60 蜂窝上网" = "Connecté via cellulaire U60";
+"未接入中继或其他宽带" = "Aucun relais ni autre accès connecté";

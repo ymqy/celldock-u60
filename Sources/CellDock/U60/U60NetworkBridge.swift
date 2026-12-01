@@ -63,7 +63,45 @@ enum U60NetworkBridge {
         status.ipv4Address = U60SnapshotMapper.nonEmpty(wan?.ipv4_address) ?? localInterface?.localIPv4
         status.ipv4Router = u60IPv4Router
         status.ipv6Address = U60SnapshotMapper.nonEmpty(wan?.ipv6_address) ?? localInterface?.localIPv6
+        // A router-side wired/Wi-Fi relay outranks the cellular path: the Mac
+        // keeps its normal service order, so present U60 as demoted behind the
+        // relay instead of the system-primary cellular link it physically is.
+        if let relayName = relayDisplayName(wan: wan) {
+            status.higherPriorityServiceName = localInterface?.higherPriorityServiceName ?? relayName
+            status.isPrioritized = false
+            status.isDemoted = true
+            status.isSystemPrimary = false
+        }
         return status
+    }
+
+    // MARK: - Relay recognition
+
+    /// Human-readable name of the router's upstream relay (wired Ethernet or
+    /// Wi-Fi re-broadcast) when the `cell-hub` WAN payload reports one active;
+    /// `nil` when the router is serving plain cellular.
+    static func relayDisplayName(wan: U60WANInfo?) -> String? {
+        guard let wan else { return nil }
+        let mode = (wan.relay_mode ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let active = wan.relay_active == true
+        let modeDriven = wan.relay_active == nil
+            && (mode == "eth" || mode == "wifi" || mode == "relay")
+        guard active || modeDriven else { return nil }
+        switch mode {
+        case "eth":
+            return L10n.tr("U60 有线中继")
+        case "wifi":
+            return L10n.tr("U60 Wi‑Fi 中继")
+        default:
+            break
+        }
+        let iface = (wan.relay_iface ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if active, !iface.isEmpty {
+            return L10n.tr("U60 网络中继")
+        }
+        return nil
     }
 
     // MARK: - Transport classification
@@ -253,9 +291,14 @@ enum U60NetworkBridge {
                 // Best-effort: ignore a non-zero exit (restricted / single-active).
                 _ = try? await runNetworkSetup(["-ordernetworkservices"] + desiredOrder)
             }
-            try await client.setWANEnabled(false)
-        case .standby, .preferred:
-            try await client.setWANEnabled(true)
+            try await client.setWANEnabled(false, preferCellular: false)
+        case .standby:
+            try await client.setWANEnabled(true, preferCellular: false)
+            if let desiredOrder {
+                _ = try? await runNetworkSetup(["-ordernetworkservices"] + desiredOrder)
+            }
+        case .preferred:
+            try await client.setWANEnabled(true, preferCellular: true)
             if let desiredOrder {
                 _ = try? await runNetworkSetup(["-ordernetworkservices"] + desiredOrder)
             }

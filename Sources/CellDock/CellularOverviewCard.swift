@@ -722,6 +722,9 @@ struct CellularOverviewCard: View {
         if isEnablingCellularNetworking { return L10n.tr("正在检查网络优先级") }
         if displayedNetworkMode == .standby {
             if displayedNetwork.isSystemPrimary || displayedNetwork.isPrioritized {
+                if isU60WirelessModule {
+                    return L10n.tr("当前通过 U60 蜂窝上网")
+                }
                 return L10n.tr("当前没有其他可用网络")
             }
             return L10n.tr("%@保持优先", higherPriorityNetworkName)
@@ -735,6 +738,9 @@ struct CellularOverviewCard: View {
         if isEnablingCellularNetworking { return L10n.tr("连接建立后自动检查") }
         if displayedNetworkMode == .standby {
             if displayedNetwork.isSystemPrimary || displayedNetwork.isPrioritized {
+                if isU60WirelessModule {
+                    return L10n.tr("未接入中继或其他宽带")
+                }
                 return L10n.tr("蜂窝网络可能暂时承载流量")
             }
             return L10n.tr("蜂窝接口保持连接")
@@ -754,6 +760,9 @@ struct CellularOverviewCard: View {
         }
         if displayedNetworkMode == .standby {
             if displayedNetwork.isSystemPrimary || displayedNetwork.isPrioritized {
+                if isU60WirelessModule {
+                    return "antenna.radiowaves.left.and.right"
+                }
                 return "exclamationmark.triangle.fill"
             }
             return higherPriorityNetworkName == "Wi‑Fi" ? "wifi" : "network"
@@ -766,6 +775,10 @@ struct CellularOverviewCard: View {
 
     private var networkPriorityColor: Color {
         if displayedNetworkMode == .standby {
+            if isU60WirelessModule {
+                // A standalone U60 cellular hotspot is not a warning state.
+                return .blue
+            }
             return displayedNetwork.isSystemPrimary || displayedNetwork.isPrioritized
                 ? .orange
                 : .blue
