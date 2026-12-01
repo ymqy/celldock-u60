@@ -916,6 +916,76 @@ do {
     U60MockURLProtocol.clearHandler()
 }
 
+// MARK: - U60APIClient concurrent invalidation race regression test
+
+do {
+    let baseURL = URL(string: "http://u60.mock.localhost:53111")!
+    let box = U60AsyncBox()
+    runAsyncTest {
+        for iteration in 0..<20 {
+            let counter = U60MockCounterState()
+            U60MockURLProtocol.setHandler { request in
+                switch request.url?.path {
+                case "/api/auth/login":
+                    let token = counter.bumpLogin() == 1 ? "tok-stale" : "tok-fresh"
+                    return (200, Data("{\"ok\":true,\"data\":{\"token\":\"\(token)\"},\"error\":null}".utf8))
+                case "/api/voice/audio/stop":
+                    if request.value(forHTTPHeaderField: "Authorization") == "Bearer tok-fresh" {
+                        return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+                    }
+                    return (401, Data(#"{"ok":false,"error":"unauthorized"}"#.utf8))
+                default:
+                    return (404, Data(#"{"ok":false,"error":"not found"}"#.utf8))
+                }
+            }
+            let client = U60APIClient(
+                candidatesProvider: { [baseURL] },
+                passwordProvider: { "unit-test-secret" },
+                sessionConfiguration: .u60Mock()
+            )
+            let tasks = (0..<16).map { _ in
+                Task.detached(priority: .userInitiated) { () -> String? in
+                    do {
+                        try await client.stopAudioBridge()
+                        return nil
+                    } catch is U60APIError {
+                        return nil
+                    } catch {
+                        return "non-U60APIError in iteration \(iteration): \(error)"
+                    }
+                }
+            }
+            let invalidator = Task.detached(priority: .userInitiated) {
+                if iteration % 2 == 1 {
+                    await Task.yield()
+                }
+                await client.invalidate()
+            }
+            await invalidator.value
+            for task in tasks {
+                if let unexpected = await task.value, box.error == nil {
+                    box.error = U60APIError.transport(unexpected)
+                }
+            }
+            do {
+                try await client.stopAudioBridge()
+                if box.error == nil {
+                    box.error = U60APIError.transport("post-invalidation call unexpectedly succeeded in iteration \(iteration)")
+                }
+            } catch is U60APIError {
+                // Expected after invalidate()
+            } catch {
+                if box.error == nil {
+                    box.error = error
+                }
+            }
+            U60MockURLProtocol.clearHandler()
+        }
+    }
+    check(box.error == nil, "concurrent 401->login + invalidate never throws unexpected error or NSGenericException: \(String(describing: box.error))")
+    U60MockURLProtocol.clearHandler()
+}
+
 // MARK: - U60NetworkBridge.makeStatus
 
 do {

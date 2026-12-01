@@ -789,19 +789,93 @@ private struct U60ATResponse: Decodable, Equatable {
 }
 
 
-actor U60APIClient {
+private final class LockedDataTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelledBeforeStart = false
+
+    func bindAndResume(_ created: URLSessionDataTask) {
+        let shouldCancel: Bool = lock.withLock {
+            if self.cancelledBeforeStart {
+                return true
+            }
+            self.task = created
+            return false
+        }
+        if shouldCancel {
+            created.cancel()
+        } else {
+            created.resume()
+        }
+    }
+
+    func cancel() {
+        let existing: URLSessionDataTask? = lock.withLock {
+            self.cancelledBeforeStart = true
+            return self.task
+        }
+        existing?.cancel()
+    }
+}
+
+/// Wraps `URLSession` so `dataTask(with:completionHandler:)` creation and
+/// `invalidateAndCancel()` are serialized under one lock. Foundation's async
+/// `URLSession.data(for:)` hops off the caller's actor before creating the
+/// underlying `URLSessionDataTask`, which otherwise lets `invalidate()` race
+/// in between and raise an uncatchable `NSGenericException`.
+private final class InvalidatableURLSession: @unchecked Sendable {
+    private let lock = NSLock()
     private let session: URLSession
+    private var invalidated = false
+
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    func invalidate() {
+        lock.withLock {
+            guard !self.invalidated else { return }
+            self.invalidated = true
+            self.session.invalidateAndCancel()
+        }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let taskBox = LockedDataTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
+                let createdTask: URLSessionDataTask? = self.lock.withLock {
+                    guard !self.invalidated else { return nil }
+                    return self.session.dataTask(with: request) { data, response, error in
+                        if let error {
+                            continuation.resume(throwing: U60APIError.transport(error.localizedDescription))
+                        } else if let data, let response {
+                            continuation.resume(returning: (data, response))
+                        } else {
+                            continuation.resume(throwing: U60APIError.transport("Empty URLSession response"))
+                        }
+                    }
+                }
+                guard let createdTask else {
+                    continuation.resume(throwing: U60APIError.transport("U60 client invalidated"))
+                    return
+                }
+                taskBox.bindAndResume(createdTask)
+            }
+        } onCancel: {
+            taskBox.cancel()
+        }
+    }
+}
+
+actor U60APIClient {
+    private let session: InvalidatableURLSession
     private let candidatesProvider: @Sendable () -> [URL]
     private let passwordProvider: @Sendable () -> String
 
     private var activeBaseURL: URL?
     private var activeBaseSelectedAt: Date?
     private var token: String?
-    /// Set by `invalidate()`: `URLSession` raises an uncatchable
-    /// `NSGenericException` when a *new* task is created on an invalidated
-    /// session, so every request entry point checks this flag first (the
-    /// actor guarantees no interleaving between the check and task creation).
-    private var isInvalidated = false
 
     init(
         candidates: [URL],
@@ -811,7 +885,7 @@ actor U60APIClient {
         let snapshot = candidates
         self.candidatesProvider = { snapshot }
         self.passwordProvider = passwordProvider
-        self.session = Self.makeSession(configuration: sessionConfiguration)
+        self.session = InvalidatableURLSession(session: Self.makeSession(configuration: sessionConfiguration))
     }
 
     init(
@@ -821,7 +895,7 @@ actor U60APIClient {
     ) {
         self.candidatesProvider = candidatesProvider
         self.passwordProvider = passwordProvider
-        self.session = Self.makeSession(configuration: sessionConfiguration)
+        self.session = InvalidatableURLSession(session: Self.makeSession(configuration: sessionConfiguration))
     }
 
     /// Builds the backing session. `nil` keeps the production `.ephemeral`
@@ -845,9 +919,7 @@ actor U60APIClient {
     /// stale Wi‑Fi IP fail immediately instead of hanging until the request
     /// timeout, so a rebuilt client can take over without socket residue.
     func invalidate() {
-        guard !isInvalidated else { return }
-        isInvalidated = true
-        session.invalidateAndCancel()
+        session.invalidate()
     }
 
     // MARK: API
@@ -1069,18 +1141,7 @@ actor U60APIClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        // Actor isolation makes this check atomic with the task creation below:
-        // invalidate() can only run while this task is suspended, never between.
-        if isInvalidated {
-            throw U60APIError.transport("U60 client invalidated")
-        }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw U60APIError.transport(error.localizedDescription)
-        }
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
         if status == 401, authenticated, retryAuth {
@@ -1120,16 +1181,7 @@ actor U60APIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try jsonBody(["password": passwordProvider()])
-        if isInvalidated {
-            throw U60APIError.transport("U60 client invalidated")
-        }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw U60APIError.transport(error.localizedDescription)
-        }
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else { throw U60APIError.unauthorized }
         let envelope = try JSONDecoder().decode(U60Envelope<U60LoginData>.self, from: data)
