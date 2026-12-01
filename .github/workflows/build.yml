@@ -74,13 +74,14 @@ jobs:
 
       - name: Resolve version & release metadata
         id: version
-        shell: zsh --no-rcs -euo pipefail {0}
+        shell: zsh {0}
         env:
           EVENT_NAME: ${{ github.event_name }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
           FORCED_VERSION: ${{ inputs.release_version }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
+          set -euo pipefail
           PLIST_VERSION="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
           BUILD_NUMBER="$((200 + RUN_NUMBER))"
           COMMIT_MESSAGE="$(git log -1 --pretty=%B)"
@@ -140,12 +141,16 @@ jobs:
 
       - name: Import code signing certificate
         id: cert
-        if: ${{ secrets.CELLDOCK_CERT_P12_BASE64 != '' }}
-        shell: zsh --no-rcs -euo pipefail {0}
+        shell: zsh {0}
         env:
           CERT_BASE64: ${{ secrets.CELLDOCK_CERT_P12_BASE64 }}
           CERT_PASSWORD: ${{ secrets.CELLDOCK_CERT_PASSWORD }}
         run: |
+          set -euo pipefail
+          if [[ -z "${CERT_BASE64:-}" ]]; then
+            echo "No CELLDOCK_CERT_P12_BASE64 secret configured; using ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/celldock-build.keychain-db"
           security create-keychain -p "$CERT_PASSWORD" "$KEYCHAIN_PATH"
           security default-keychain -s "$KEYCHAIN_PATH"
@@ -183,11 +188,13 @@ jobs:
 
       - name: Clean up temporary keychain
         if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.cert.outputs.keychain }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ steps.cert.outputs.keychain }}" ]]; then
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
             security default-keychain -s login.keychain || true
-            security delete-keychain "${{ steps.cert.outputs.keychain }}" || true
+            security delete-keychain "$KEYCHAIN_PATH" || true
           fi
 
       - name: Upload artifacts
