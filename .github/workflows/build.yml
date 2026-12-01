@@ -1,0 +1,208 @@
+name: Build & Release CellDock macOS
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Force the release version (e.g. 0.4.0). Empty = auto."
+        required: false
+        type: string
+        default: ""
+      publish_release:
+        description: "Publish a GitHub Release for this run"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode 26 SDK
+        run: |
+          set -euo pipefail
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          if [[ "${SDK_VERSION%%.*}" -lt 26 ]]; then
+            for app in /Applications/Xcode_26*.app; do
+              [[ -d "$app/Contents/Developer" ]] || continue
+              echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+              break
+            done
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ThirdParty/vowifi-go/go.mod
+
+      - name: Cache SwiftPM artifacts and Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/artifacts
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-celldock-${{ hashFiles('Package.resolved', 'ThirdParty/vowifi-go/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-celldock-
+
+      - name: Localizations and self tests
+        run: |
+          set -euo pipefail
+          chmod +x scripts/check_localizations.py scripts/run_tests.sh \
+            scripts/package_ci_release.sh scripts/sign_ed25519.swift \
+            script/build_and_run.sh
+          ./scripts/check_localizations.py
+          ./scripts/run_tests.sh
+
+      - name: Resolve version & release metadata
+        id: version
+        shell: zsh --no-rcs -euo pipefail {0}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          FORCED_VERSION: ${{ inputs.release_version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          PLIST_VERSION="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          BUILD_NUMBER="$((200 + RUN_NUMBER))"
+          COMMIT_MESSAGE="$(git log -1 --pretty=%B)"
+
+          SHOULD_RELEASE=true
+          case "$EVENT_NAME" in
+            pull_request) SHOULD_RELEASE=false ;;
+            workflow_dispatch)
+              if [[ "$PUBLISH_RELEASE" != "true" ]]; then
+                SHOULD_RELEASE=false
+              fi
+              ;;
+          esac
+          case "$COMMIT_MESSAGE" in
+            *"[skip release]"*|*"[no release]"*) SHOULD_RELEASE=false ;;
+          esac
+
+          VERSION="$PLIST_VERSION"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$FORCED_VERSION" ]]; then
+            VERSION="${FORCED_VERSION#v}"
+          elif [[ "$SHOULD_RELEASE" == "true" ]]; then
+            TAGGED_VERSIONS=()
+            while IFS= read -r TAG_LINE; do
+              [[ -n "$TAG_LINE" ]] && TAGGED_VERSIONS+=("$TAG_LINE")
+            done < <(
+              git tag -l 'v*' | sed 's/^v//' \
+                | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V
+            )
+            if [[ "${#TAGGED_VERSIONS[@]}" -eq 0 ]]; then
+              VERSION="$PLIST_VERSION"
+            else
+              MAX_TAG="${TAGGED_VERSIONS[-1]}"
+              HIGHER="$(printf '%s\n%s\n' "$PLIST_VERSION" "$MAX_TAG" | sort -V | tail -n 1)"
+              if [[ "$PLIST_VERSION" == "$HIGHER" && "$PLIST_VERSION" != "$MAX_TAG" ]]; then
+                VERSION="$PLIST_VERSION"
+              else
+                read -r MAJOR MINOR PATCH <<< "${MAX_TAG//./ }"
+                case "$COMMIT_MESSAGE" in
+                  *"[major]"*) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                  *"[minor]"*) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                  *) PATCH=$((PATCH + 1)) ;;
+                esac
+                VERSION="$MAJOR.$MINOR.$PATCH"
+                while git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; do
+                  PATCH=$((PATCH + 1))
+                  VERSION="$MAJOR.$MINOR.$PATCH"
+                done
+              fi
+            fi
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved version v$VERSION (build $BUILD_NUMBER), should_release=$SHOULD_RELEASE"
+
+      - name: Import code signing certificate
+        id: cert
+        if: ${{ secrets.CELLDOCK_CERT_P12_BASE64 != '' }}
+        shell: zsh --no-rcs -euo pipefail {0}
+        env:
+          CERT_BASE64: ${{ secrets.CELLDOCK_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CELLDOCK_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/celldock-build.keychain-db"
+          security create-keychain -p "$CERT_PASSWORD" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$CERT_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -t 3600 "$KEYCHAIN_PATH"
+          printf '%s' "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/celldock.p12"
+          security import "$RUNNER_TEMP/celldock.p12" -k "$KEYCHAIN_PATH" \
+            -P "$CERT_PASSWORD" -A -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$CERT_PASSWORD" "$KEYCHAIN_PATH"
+          IDENTITY="$(
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" |
+              awk -F'"' '/"Developer ID Application:/ { print $2; exit }'
+          )"
+          [[ -n "$IDENTITY" ]] || IDENTITY="$(
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" |
+              awk -F'"' 'NF > 1 { print $2; exit }'
+          )"
+          [[ -n "$IDENTITY" ]] || {
+            echo "Imported certificate has no code-signing identity." >&2
+            exit 1
+          }
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "keychain=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Package release assets
+        env:
+          CI: "true"
+          CELLDOCK_VERSION: ${{ steps.version.outputs.version }}
+          CELLDOCK_BUILD_VERSION: ${{ steps.version.outputs.build }}
+          CELLDOCK_RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          CELLDOCK_CODESIGN_IDENTITY: ${{ steps.cert.outputs.identity }}
+          CELLDOCK_UPDATE_ED25519_KEY: ${{ secrets.CELLDOCK_UPDATE_ED25519_KEY }}
+        run: ./scripts/package_ci_release.sh
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ steps.cert.outputs.keychain }}" ]]; then
+            security default-keychain -s login.keychain || true
+            security delete-keychain "${{ steps.cert.outputs.keychain }}" || true
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CellDock-macOS-universal
+          path: dist-release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: CellDock ${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: dist-release/*
+          generate_release_notes: true

@@ -16,19 +16,18 @@ HELPER_DIR="$APP_CONTENTS/Library/PrivilegedHelperTools"
 DAEMON_DIR="$APP_CONTENTS/Library/LaunchDaemons"
 WORKSPACE_HOME="$ROOT_DIR/.build/home"
 WORKSPACE_CACHE="$ROOT_DIR/.build/caches"
-SIGN_IDENTITY="${CELLDOCK_CODESIGN_IDENTITY:-${MAVO_CODESIGN_IDENTITY:-}}"
+SIGN_IDENTITY="${CELLDOCK_CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
+  # Only ever auto-detect this project's own certificate; never fall back to
+  # another project's identity.
   SIGN_IDENTITY="$(
     security find-identity -v -p codesigning |
-      awk -F'"' '/"Apple Development:/ { print $2; exit }'
+      awk -F'"' '/"CellDock Code Signing"/ { print $2; exit }'
   )"
 fi
-
-[[ -n "$SIGN_IDENTITY" ]] || {
-  print -u2 "No stable Apple Development signing identity is available."
-  print -u2 "Set CELLDOCK_CODESIGN_IDENTITY to a valid code-signing identity."
-  exit 1
-}
+# No dedicated certificate (or no Apple Development cert at all): sign ad-hoc
+# so local builds never fail on missing certificates.
+[[ -n "$SIGN_IDENTITY" ]] || SIGN_IDENTITY="-"
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-beta.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer
@@ -111,6 +110,32 @@ fi
 cp "$BIN_DIR/CellDock" "$APP_BINARY"
 cp "$BIN_DIR/CellDockNetworkHelper" "$HELPER_DIR/CellDockNetworkHelper"
 ditto "$BIN_DIR/Sparkle.framework" "$APP_FRAMEWORKS/Sparkle.framework"
+# Build the Go VoWiFi runtime when the Go toolchain is installed; skip
+# gracefully on machines (like some local dev boxes) without `go`.
+VOWIFI_GO_ROOT="$ROOT_DIR/ThirdParty/vowifi-go"
+if command -v go >/dev/null 2>&1 \
+  && [[ -f "$VOWIFI_GO_ROOT/go.mod" && -d "$VOWIFI_GO_ROOT/vendor" ]]; then
+  VOWIFI_STAGE_DIR="$ROOT_DIR/.build/vowifi"
+  mkdir -p "$VOWIFI_STAGE_DIR"
+  for GO_ARCH in arm64 amd64; do
+    OUTPUT_ARCH="$GO_ARCH"
+    [[ "$GO_ARCH" == amd64 ]] && OUTPUT_ARCH="x86_64"
+    (
+      cd "$VOWIFI_GO_ROOT"
+      CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" \
+        go build -mod=vendor -trimpath -ldflags='-s -w' \
+        -o "$VOWIFI_STAGE_DIR/CellDockVoWiFiRuntime-$OUTPUT_ARCH" \
+        ./cmd/celldock-vowifi-runtime
+    )
+  done
+  lipo -create \
+    "$VOWIFI_STAGE_DIR/CellDockVoWiFiRuntime-arm64" \
+    "$VOWIFI_STAGE_DIR/CellDockVoWiFiRuntime-x86_64" \
+    -output "$HELPER_DIR/CellDockVoWiFiRuntime"
+  chmod 0755 "$HELPER_DIR/CellDockVoWiFiRuntime"
+else
+  print "Go toolchain not found; skipping CellDockVoWiFiRuntime in this dev build."
+fi
 cp "$ROOT_DIR/Resources/app.celldock.mac.network.helper.plist" \
   "$DAEMON_DIR/app.celldock.mac.network.helper.plist"
 cp "$ROOT_DIR/Resources/CellDock.icns" "$APP_RESOURCES/CellDock.icns"
@@ -137,11 +162,31 @@ fi
 }
 
 xattr -cr "$APP_BUNDLE"
+SPARKLE_FRAMEWORK="$APP_FRAMEWORKS/Sparkle.framework"
+SPARKLE_VERSION="$SPARKLE_FRAMEWORK/Versions/B"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+  "$SPARKLE_VERSION/XPCServices/Installer.xpc"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+  --preserve-metadata=entitlements \
+  "$SPARKLE_VERSION/XPCServices/Downloader.xpc"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+  "$SPARKLE_VERSION/Autoupdate"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+  "$SPARKLE_VERSION/Updater.app"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+  "$SPARKLE_FRAMEWORK"
 codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
   --identifier app.celldock.mac.network.helper \
   "$HELPER_DIR/CellDockNetworkHelper"
+if [[ -f "$HELPER_DIR/CellDockVoWiFiRuntime" ]]; then
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+    --identifier app.celldock.mac.vowifi.runtime \
+    "$HELPER_DIR/CellDockVoWiFiRuntime"
+fi
 codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+  --identifier "$BUNDLE_ID" \
+  --entitlements "$ROOT_DIR/Resources/CellDock.entitlements" \
+  "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 open_app() {

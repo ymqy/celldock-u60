@@ -22,6 +22,7 @@ outputs/
 tmp/
 *.app
 *.zip
+dist-release/
 
 # Project-specific
 website/
