@@ -168,6 +168,9 @@ cp "$ROOT/Resources/sim.svg" "$STAGE_APP/Contents/Resources/sim.svg"
 cp "$ROOT/Resources/sim1.svg" "$STAGE_APP/Contents/Resources/sim1.svg"
 cp "$ROOT/Resources/celldock-module-vertical.svg" "$STAGE_APP/Contents/Resources/celldock-module-vertical.svg"
 cp -R "$ROOT/Resources/Localization/"*.lproj "$STAGE_APP/Contents/Resources/"
+# Compile the plain-text tables to binary1 inside the staged bundle only; the
+# repository copies stay UTF-8 so scripts/check_localizations.py can parse them.
+find "$STAGE_APP/Contents/Resources" -name '*.strings' -exec /usr/bin/plutil -convert binary1 {} +
 mkdir -p "$STAGE_APP/Contents/Resources/Sounds"
 cp "$ROOT/Resources/Sounds/"* "$STAGE_APP/Contents/Resources/Sounds/"
 if [[ -d "$ROOT/Resources/ModuleVoice" ]]; then

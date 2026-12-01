@@ -63,8 +63,34 @@ extension Notification.Name {
 protocol AppLocalizedError: LocalizedError {}
 
 enum L10n {
-    static func tr(_ key: String, _ arguments: CVarArg...) -> String {
+    /// Localization lookups run on every view update, so the selected
+    /// language and the per-language `.lproj` bundles are cached behind a
+    /// lock instead of hitting UserDefaults and `Bundle(path:)` each time.
+    /// `AppLanguageController.select` invalidates the language cache after
+    /// writing the new preference.
+    private static let cacheLock = NSLock()
+    private static var cachedBundles: [AppLanguage: Bundle] = [:]
+    private static var cachedLanguage: AppLanguage?
+
+    private static func currentLanguage() -> AppLanguage {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = cachedLanguage { return cached }
         let language = AppLanguage.storedPreference
+        cachedLanguage = language
+        return language
+    }
+
+    /// Pass the newly selected language to keep the cache warm, or `nil` to
+    /// force the next lookup to re-read the stored preference.
+    fileprivate static func invalidateLanguageCache(_ language: AppLanguage? = nil) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedLanguage = language
+    }
+
+    static func tr(_ key: String, _ arguments: CVarArg...) -> String {
+        let language = currentLanguage()
         let bundle = localizedBundle(for: language) ?? .main
         let value = bundle.localizedString(forKey: key, value: key, table: nil)
         guard !arguments.isEmpty else { return value }
@@ -92,10 +118,17 @@ enum L10n {
     }
 
     private static func localizedBundle(for language: AppLanguage) -> Bundle? {
-        guard let path = Bundle.main.path(forResource: language.rawValue, ofType: "lproj") else {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = cachedBundles[language] {
+            return cached
+        }
+        guard let path = Bundle.main.path(forResource: language.rawValue, ofType: "lproj"),
+              let bundle = Bundle(path: path) else {
             return nil
         }
-        return Bundle(path: path)
+        cachedBundles[language] = bundle
+        return bundle
     }
 }
 
@@ -112,6 +145,7 @@ final class AppLanguageController: ObservableObject {
     func select(_ language: AppLanguage) {
         guard language != selectedLanguage else { return }
         UserDefaults.standard.set(language.rawValue, forKey: AppLanguage.defaultsKey)
+        L10n.invalidateLanguageCache(language)
         selectedLanguage = language
         NotificationCenter.default.post(name: .cellDockAppLanguageDidChange, object: language)
     }

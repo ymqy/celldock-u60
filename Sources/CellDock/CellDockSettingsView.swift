@@ -97,7 +97,7 @@ struct CellDockSettingsView: View {
         )) { _ in
             refreshSystemPermissionState()
         }
-        .alert("开启验证码自动删除？", isPresented: $isConfirmingVerificationAutoDelete) {
+        .alert(L10n.tr("开启验证码自动删除？"), isPresented: $isConfirmingVerificationAutoDelete) {
             Button("取消", role: .cancel) { }
             Button("开启", role: .destructive) {
                 appState.setAutoDeleteReadVerificationMessages(true)
@@ -105,7 +105,7 @@ struct CellDockSettingsView: View {
         } message: {
             Text("验证码短信被标记已读 30 分钟后，将从模块/SIM 和本地永久删除，无法撤销。")
         }
-        .alert("开启通话自动录音？", isPresented: $isConfirmingAutomaticRecording) {
+        .alert(L10n.tr("开启通话自动录音？"), isPresented: $isConfirmingAutomaticRecording) {
             Button("取消", role: .cancel) { }
             Button("同意并开启") {
                 recordingConsent = true

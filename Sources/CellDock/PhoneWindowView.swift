@@ -1537,7 +1537,7 @@ private struct ContactsManagementView: View {
         } message: {
             Text("只会从 macOS 系统通讯录删除联系人；已有短信、通话记录和录音会保留号码。")
         }
-        .alert("新建分组", isPresented: $isCreatingGroup) {
+        .alert(L10n.tr("新建分组"), isPresented: $isCreatingGroup) {
             TextField("分组名称", text: $newGroupName)
             Button("取消", role: .cancel) { newGroupName = "" }
             Button("创建") {

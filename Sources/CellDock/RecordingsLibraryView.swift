@@ -63,7 +63,7 @@ struct RecordingsLibraryView: View {
         } message: {
             Text("音频文件将从这台 Mac 永久删除；最近通话记录仍会保留。")
         }
-        .alert("重命名录音", isPresented: $isRenaming) {
+        .alert(L10n.tr("重命名录音"), isPresented: $isRenaming) {
             TextField("录音名称", text: $renameText)
             Button("取消", role: .cancel) {}
             Button("保存") { saveRename() }

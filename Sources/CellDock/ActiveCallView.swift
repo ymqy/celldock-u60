@@ -78,7 +78,7 @@ struct ActiveCallView: View {
             dtmfDigits = ""
             keypadFocused = false
         }
-        .alert("开始通话录音？", isPresented: $showingRecordingConsent) {
+        .alert(L10n.tr("开始通话录音？"), isPresented: $showingRecordingConsent) {
             Button("取消", role: .cancel) {}
             Button("同意并开始") {
                 recordingConsent = true

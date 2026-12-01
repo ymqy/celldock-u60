@@ -115,6 +115,9 @@ cp "$ROOT_DIR/Resources/app.celldock.mac.network.helper.plist" \
   "$DAEMON_DIR/app.celldock.mac.network.helper.plist"
 cp "$ROOT_DIR/Resources/CellDock.icns" "$APP_RESOURCES/CellDock.icns"
 cp -R "$ROOT_DIR/Resources/Localization/"*.lproj "$APP_RESOURCES/"
+# Compile the plain-text tables to binary1 inside the built bundle only; the
+# repository copies stay UTF-8 so scripts/check_localizations.py can parse them.
+find "$APP_RESOURCES" -name '*.strings' -exec /usr/bin/plutil -convert binary1 {} +
 mkdir -p "$APP_RESOURCES/Sounds"
 cp "$ROOT_DIR/Resources/Sounds/"* "$APP_RESOURCES/Sounds/"
 if [[ -d "$ROOT_DIR/Resources/ModuleVoice" ]]; then
