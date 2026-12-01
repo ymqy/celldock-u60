@@ -34,8 +34,11 @@ final class AppState: ObservableObject {
     @Published private(set) var u60ModemSnapshot = ModemSnapshot()
     @Published private(set) var u60RadioNetSelect: String?
     @Published private(set) var isChangingU60RadioMode = false
-    /// Live cellular-data speed reported by the U60 router itself.
-    @Published private(set) var u60RouterThroughput: NetworkThroughput?
+    /// Live cellular-data speed reported by the U60 router itself. Kept as a
+    /// plain stored property (not `@Published`): only 1s timers in
+    /// `ModuleThroughputMonitor` and `SIMManagementView` read it, so per-poll
+    /// byte fluctuations never fan out `AppState.objectWillChange` redraws.
+    private(set) var u60RouterThroughput: NetworkThroughput?
     /// Last WAN-up state reported by the U60 router (nil until first poll).
     private var u60RouterWANUp: Bool?
     private var usbModemSnapshot = ModemSnapshot()
