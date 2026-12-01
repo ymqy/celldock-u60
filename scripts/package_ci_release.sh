@@ -35,10 +35,7 @@ fi
 SDK_BUILD_FLAGS=()
 SWIFT_SDK_ARGS=()
 if [[ -n "${SDKROOT:-}" ]]; then
-  SDK_BUILD_FLAGS=(
-    -Xswiftc -sdk -Xswiftc "$SDKROOT"
-    -Xcc -isysroot -Xcc "$SDKROOT"
-  )
+  SDK_BUILD_FLAGS=(--sdk "$SDKROOT")
   SWIFT_SDK_ARGS=(-sdk "$SDKROOT")
 fi
 
@@ -47,14 +44,6 @@ MACOS_SDK_VERSION="$(xcrun --sdk "${SDKROOT:-macosx}" --show-sdk-version)"
   print -u2 "Could not determine the installed macOS SDK version: $MACOS_SDK_VERSION"
   exit 1
 }
-# SwiftPM records the deployment target as the SDK version in LC_BUILD_VERSION,
-# which would put the app in compatibility mode; pass both values explicitly.
-LINKER_PLATFORM_OPTIONS=(
-  -Xlinker -platform_version
-  -Xlinker macos
-  -Xlinker 14.0
-  -Xlinker "$MACOS_SDK_VERSION"
-)
 
 mkdir -p "$ROOT/.build/home" "$ROOT/.build/caches/clang" "$ROOT/.build/caches/swiftpm"
 REAL_HOME="$HOME"
@@ -67,16 +56,18 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$ROOT/.build/caches}"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$ROOT/.build/caches/clang}"
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$ROOT/.build/caches/swiftpm}"
 
-swift build --disable-sandbox -Xswiftc -disable-sandbox \
+for PRODUCT_NAME in CellDock CellDockNetworkHelper; do
+  swift build --disable-sandbox \
+    -c release \
+    --arch arm64 --arch x86_64 \
+    --product "$PRODUCT_NAME" \
+    ${SDK_BUILD_FLAGS[@]+"${SDK_BUILD_FLAGS[@]}"}
+done
+BIN_DIR="$(swift build --disable-sandbox \
   -c release \
   --arch arm64 --arch x86_64 \
+  --product CellDock \
   ${SDK_BUILD_FLAGS[@]+"${SDK_BUILD_FLAGS[@]}"} \
-  "${LINKER_PLATFORM_OPTIONS[@]}"
-BIN_DIR="$(swift build --disable-sandbox -Xswiftc -disable-sandbox \
-  -c release \
-  --arch arm64 --arch x86_64 \
-  ${SDK_BUILD_FLAGS[@]+"${SDK_BUILD_FLAGS[@]}"} \
-  "${LINKER_PLATFORM_OPTIONS[@]}" \
   --show-bin-path)"
 
 # Restore the real $HOME before staging (Go module cache) and codesign.
@@ -121,6 +112,18 @@ if [[ -d "$ROOT/Resources/ModuleVoice" ]]; then
 fi
 cp "$BIN_DIR/CellDock" "$STAGE_APP/Contents/MacOS/CellDock"
 cp "$BIN_DIR/CellDockNetworkHelper" "$STAGE_APP/$HELPER_RELATIVE"
+# SwiftPM records sdk=14.0 by default, which puts macOS 26 UI into legacy
+# compatibility mode; stamp minos=14.0 + sdk=$MACOS_SDK_VERSION via vtool
+# across both Universal slices instead of passing multi-token -Xlinker flags
+# that Xcode 26 SwiftBuild mishandles.
+for MACH_BIN in \
+  "$STAGE_APP/Contents/MacOS/CellDock" \
+  "$STAGE_APP/$HELPER_RELATIVE"; do
+  xcrun vtool -set-build-version macos 14.0 "$MACOS_SDK_VERSION" \
+    -replace -output "$MACH_BIN.vtool" "$MACH_BIN"
+  mv "$MACH_BIN.vtool" "$MACH_BIN"
+  chmod 0755 "$MACH_BIN"
+done
 cp "$ROOT/Resources/app.celldock.mac.network.helper.plist" "$STAGE_APP/$PLIST_RELATIVE"
 
 VOWIFI_GO_ROOT="$ROOT/ThirdParty/vowifi-go"
@@ -153,7 +156,13 @@ else
   print "Go toolchain not found; packaging without CellDockVoWiFiRuntime."
 fi
 
-[[ -d "$SPARKLE_FRAMEWORK_SOURCE" ]] || {
+if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" && -d "$BIN_DIR/Sparkle.framework" ]]; then
+  SPARKLE_FRAMEWORK_SOURCE="$BIN_DIR/Sparkle.framework"
+fi
+if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" && -d "$ROOT/.build/artifacts" ]]; then
+  SPARKLE_FRAMEWORK_SOURCE="$(find "$ROOT/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -type d -print -quit 2>/dev/null || true)"
+fi
+[[ -n "$SPARKLE_FRAMEWORK_SOURCE" && -d "$SPARKLE_FRAMEWORK_SOURCE" ]] || {
   print -u2 "SwiftPM did not resolve the Sparkle framework."
   exit 1
 }
