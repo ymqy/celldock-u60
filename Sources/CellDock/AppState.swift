@@ -29,6 +29,10 @@ final class AppState: ObservableObject {
     @Published private(set) var u60ModemSnapshot = ModemSnapshot()
     @Published private(set) var u60RadioNetSelect: String?
     @Published private(set) var isChangingU60RadioMode = false
+    /// Live cellular-data speed reported by the U60 router itself.
+    @Published private(set) var u60RouterThroughput: NetworkThroughput?
+    /// Last WAN-up state reported by the U60 router (nil until first poll).
+    private var u60RouterWANUp: Bool?
     private var usbModemSnapshot = ModemSnapshot()
     private var u60ConfigCancellable: AnyCancellable?
     @Published private(set) var euicc = EUICCSnapshot.empty
@@ -341,7 +345,18 @@ final class AppState: ObservableObject {
     func networkMode(for moduleID: CellularModuleID) -> CellularNetworkMode {
         if let pending = pendingCellularNetworkModesByModuleID[moduleID] { return pending }
         if let stored = cellularNetworkModesByModuleID[moduleID] { return stored }
-        return storedCellularNetworkMode(for: moduleID) ?? .defaultConnectionMode
+        if let stored = storedCellularNetworkMode(for: moduleID) { return stored }
+        if moduleID == .u60Wireless {
+            // No explicit choice yet: derive the mode from the router's live
+            // WAN state instead of forcing the USB default.
+            if u60RouterWANUp == false { return .off }
+            if networkStatus(for: .u60Wireless).isSystemPrimary,
+               usbModemSnapshot.state == .disconnected {
+                return .preferred
+            }
+            return .standby
+        }
+        return .defaultConnectionMode
     }
 
     func networkStatus(for moduleID: CellularModuleID) -> CellularNetworkStatus {
@@ -558,10 +573,10 @@ final class AppState: ObservableObject {
                     id: .u60Wireless,
                     displayName: u60ConfigStore.config.displayName,
                     modem: u60ModemSnapshot,
-                    network: CellularNetworkStatus(),
+                    network: networkStatus(for: .u60Wireless),
                     cardKind: .physicalSIM,
                     isActiveSession: u60ModemSnapshot.isConnected,
-                    isPrimaryData: false
+                    isPrimaryData: networkMode(for: .u60Wireless) == .preferred
                 )
             )
         }
@@ -855,6 +870,26 @@ final class AppState: ObservableObject {
             self?.u60RadioNetSelect = netSelect
         }
         u60Session.onLastError = { _ in }
+        u60Session.currentModeProvider = { [weak self] in
+            guard let self else { return .standby }
+            return self.networkMode(for: .u60Wireless)
+        }
+        u60Session.onRouterThroughput = { [weak self] throughput in
+            self?.u60RouterThroughput = throughput
+        }
+        u60Session.onRouterWANUp = { [weak self] isUp in
+            self?.u60RouterWANUp = isUp
+        }
+        u60Session.onNetworkStatus = { [weak self] status in
+            guard let self else { return }
+            self.networkStatusesByModuleID[.u60Wireless] = status
+            if self.usbModemSnapshot.state == .disconnected {
+                // No USB data module: the U60 route owns the global cellular
+                // presentation (`network`) and the primary-data selection.
+                self.network = status
+                self.primaryDataModuleID = status.isEnabled ? .u60Wireless : nil
+            }
+        }
         u60ConfigCancellable = u60ConfigStore.$config.sink { [weak self] config in
             guard let self else { return }
             Task { @MainActor in
@@ -864,6 +899,12 @@ final class AppState: ObservableObject {
                     self.u60Session.stop()
                     self.u60ModemSnapshot = ModemSnapshot()
                     self.u60RadioNetSelect = nil
+                    self.networkStatusesByModuleID.removeValue(forKey: .u60Wireless)
+                    self.u60RouterThroughput = nil
+                    self.u60RouterWANUp = nil
+                    if self.usbModemSnapshot.state == .disconnected {
+                        self.network = CellularNetworkStatus()
+                    }
                     self.moduleCallSnapshots[.u60Wireless] = CallSnapshot(moduleID: .u60Wireless)
                     if self.currentCommunicationModuleID == .u60Wireless {
                         self.currentCommunicationModuleID = self.usbModemSnapshot.state != .disconnected
@@ -1110,7 +1151,9 @@ final class AppState: ObservableObject {
         networkModeIdentityByModuleID = networkModeIdentityByModuleID.filter {
             availableIDs.contains($0.key)
         }
-        var modes = cellularNetworkModesByModuleID.filter { availableIDs.contains($0.key) }
+        var modes = cellularNetworkModesByModuleID.filter {
+            availableIDs.contains($0.key) || $0.key == .u60Wireless
+        }
         for device in discoveredModemDevices {
             let identity = cellularNetworkPreferenceIdentity(for: device.moduleID)
             if networkModeIdentityByModuleID[device.moduleID] != identity {
@@ -1153,9 +1196,12 @@ final class AppState: ObservableObject {
             moduleIDs: availableIDs
         )
         let enabledModulesAreReady = cellularModules.allSatisfy {
-            modes[$0.id]?.isEnabled != true || $0.isDataEligible
+            modes[$0.id]?.isEnabled != true || $0.isDataEligible || $0.id == .u60Wireless
         }
-        if !signature.isEmpty,
+        // Only USB modules drive the automatic `networksetup` path; a lone
+        // wireless U60 must never trigger the root helper on startup.
+        if !availableIDs.isEmpty,
+           !signature.isEmpty,
            signature != lastScheduledNetworkConfigurationSignature,
            enabledModulesAreReady,
            !isChangingNetwork {
@@ -1311,7 +1357,9 @@ final class AppState: ObservableObject {
 
     private func moduleSnapshot(for moduleID: CellularModuleID) -> ModemSnapshot {
         if moduleID == .u60Wireless { return u60ModemSnapshot }
-        if moduleID == activeCommunicationModuleID { return modem }
+        // Never the (possibly U60-backed) primary displayed `modem` for a USB
+        // module id: USB ids must resolve to the real USB snapshot.
+        if moduleID == activeCommunicationModuleID { return usbModemSnapshot }
         guard let locationID = locationID(for: moduleID) else { return ModemSnapshot() }
         return auxiliaryModemSnapshots[locationID] ?? ModemSnapshot()
     }
@@ -1816,6 +1864,23 @@ final class AppState: ObservableObject {
             presentTransientMessage(L10n.tr("ECM 接口尚未就绪，不能启用蜂窝网络。"), isError: true)
             return
         }
+
+        let usbModulesPresent = cellularModules.contains { locationID(for: $0.id) != nil }
+        let targetU60Mode = updatedModes[.u60Wireless]
+        let u60ModeChanged = targetU60Mode.map { $0 != networkMode(for: .u60Wireless) } ?? false
+
+        // When only the wireless U60 gateway is attached, apply its mode directly
+        // through `zte-agent` without invoking the root USB network helper.
+        if !usbModulesPresent {
+            guard let targetU60Mode else { return }
+            applyU60OnlyNetworkMode(
+                targetU60Mode,
+                updatedModes: updatedModes,
+                force: force || u60ModeChanged
+            )
+            return
+        }
+
         guard let request = networkConfigurationRequest(for: updatedModes) else {
             presentTransientMessage(L10n.tr("无法建立多模组蜂窝网络配置。"), isError: true)
             return
@@ -1856,6 +1921,9 @@ final class AppState: ObservableObject {
                         guard let mode = updatedModes[module.id] else { continue }
                         self.saveCellularNetworkMode(mode, for: module.id)
                     }
+                    if u60ModeChanged, let targetU60Mode {
+                        self.u60Session.setDataNetworkMode(targetU60Mode) { _ in }
+                    }
                     let preferredID = self.cellularModules.first {
                         updatedModes[$0.id] == .preferred
                     }?.id
@@ -1863,18 +1931,23 @@ final class AppState: ObservableObject {
                         updatedModes[$0.id]?.isEnabled == true
                     }?.id
                     self.primaryDataModuleID = preferredID ?? fallbackID
-                    if let selectedID = self.primaryDataModuleID,
-                       let locationID = self.locationID(for: selectedID) {
+                    if let selectedID = self.primaryDataModuleID {
                         self.cellularNetworkMode = updatedModes[selectedID] ?? .off
-                        self.cellularRestoreDesiredMode = self.cellularNetworkMode
-                        self.cellularRestoreModuleIdentity = self.moduleSnapshot(
-                            for: selectedID
-                        ).moduleIMEI
-                        self.networkController.setPreferredLocationID(locationID)
-                        UserDefaults.standard.set(
-                            selectedID.rawValue,
-                            forKey: Self.selectedInternetModuleKey
-                        )
+                        if let locationID = self.locationID(for: selectedID) {
+                            self.cellularRestoreDesiredMode = self.cellularNetworkMode
+                            self.cellularRestoreModuleIdentity = self.moduleSnapshot(
+                                for: selectedID
+                            ).moduleIMEI
+                            self.networkController.setPreferredLocationID(locationID)
+                            UserDefaults.standard.set(
+                                selectedID.rawValue,
+                                forKey: Self.selectedInternetModuleKey
+                            )
+                        } else {
+                            self.cellularRestoreDesiredMode = .off
+                            self.networkController.setPreferredLocationID(nil)
+                            UserDefaults.standard.removeObject(forKey: Self.selectedInternetModuleKey)
+                        }
                     } else {
                         self.cellularNetworkMode = .off
                         self.cellularRestoreDesiredMode = .off
@@ -1903,6 +1976,42 @@ final class AppState: ObservableObject {
             }
         } else {
             apply()
+        }
+    }
+
+    private func applyU60OnlyNetworkMode(
+        _ targetU60Mode: CellularNetworkMode,
+        updatedModes: [CellularModuleID: CellularNetworkMode],
+        force: Bool
+    ) {
+        guard force else { return }
+        startupCellularRestorePending = false
+        isChangingNetwork = true
+        pendingCellularNetworkModesByModuleID = [.u60Wireless: targetU60Mode]
+        pendingCellularNetworkMode = targetU60Mode
+        cancelCellularLinkRecovery(resetAttempts: true)
+        dismissTransientMessage()
+
+        u60Session.setDataNetworkMode(targetU60Mode) { [weak self] result in
+            guard let self else { return }
+            self.isChangingNetwork = false
+            self.pendingCellularNetworkModesByModuleID.removeAll()
+            self.pendingCellularNetworkMode = nil
+            switch result {
+            case .success:
+                self.cellularNetworkModesByModuleID = updatedModes
+                self.lastScheduledNetworkConfigurationSignature =
+                    self.networkConfigurationSignature(
+                        modes: updatedModes,
+                        moduleIDs: self.cellularModules.map(\.id)
+                    )
+                self.saveCellularNetworkMode(targetU60Mode, for: .u60Wireless)
+                self.primaryDataModuleID = targetU60Mode.isEnabled ? .u60Wireless : nil
+                self.cellularNetworkMode = targetU60Mode
+                self.presentTransientMessage(L10n.tr("已更新 U60 蜂窝网络设置。"))
+            case let .failure(error):
+                self.presentTransientMessage(error.localizedDescription, isError: true)
+            }
         }
     }
 

@@ -54,15 +54,26 @@ final class ModuleThroughputMonitor: ObservableObject {
 
     private func sample() {
         var interfaces: [CellularModuleID: String] = [:]
+        var routerFed: Set<CellularModuleID> = []
+        var updated = histories
         for module in appState.cellularModules {
+            if module.id == .u60Wireless, let routerThroughput = appState.u60RouterThroughput {
+                // The router reports its own cellular rx/tx speeds; use them
+                // instead of the Mac-side LAN interface counters.
+                var history = updated[module.id] ?? NetworkThroughputHistory()
+                history.append(routerThroughput)
+                updated[module.id] = history
+                baselines[module.id] = nil
+                routerFed.insert(module.id)
+                continue
+            }
             // Only modules whose ECM link is up; the others show their state.
             if let name = module.network.bsdName, !name.isEmpty,
                module.network.isHardwarePresent, module.network.isLinkActive {
                 interfaces[module.id] = name
             }
         }
-        var updated = histories
-        for id in updated.keys where interfaces[id] == nil {
+        for id in updated.keys where interfaces[id] == nil && !routerFed.contains(id) {
             updated[id] = nil
             baselines[id] = nil
         }

@@ -1951,6 +1951,9 @@
 "修改" = "Change";
 
 /* U60 wireless (ZTE U60 Pro) */
+"仅保留局域网通话与短信，开启后恢复蜂窝数据" = "Keeps LAN calls and SMS only; turn it on to restore cellular data";
+"正在等待路由器蜂窝数据连接" = "Waiting for the router's cellular data connection";
+"已更新 U60 蜂窝网络设置。" = "U60 cellular network settings updated.";
 "ZTE 5G 无线网关" = "ZTE 5G Wireless Gateway";
 "U60A UDP 语音桥 (G.711 µ-law)" = "U60A UDP Voice Bridge (G.711 µ-law)";
 "局域网无线直连" = "LAN Wireless Direct";

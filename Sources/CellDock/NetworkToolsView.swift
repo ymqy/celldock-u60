@@ -20,6 +20,7 @@ struct NetworkToolsTabBar: View {
         .padding(.horizontal, 14)
         .padding(.top, 14)
         .padding(.bottom, 6)
+        .communicationWindowDragRegion()
     }
 }
 
@@ -97,6 +98,7 @@ private struct VoWiFiView: View {
                 .disabled(availableModules.isEmpty)
             }
             .padding(16)
+            .communicationWindowDragRegion()
 
             if availableModules.isEmpty {
                 ContentUnavailableView(

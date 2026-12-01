@@ -108,9 +108,15 @@ struct ResizableCommunicationSplit<Sidebar: View, Detail: View>: View {
     }
 }
 
+/// Sidebar material whose empty areas still drag the window: AppKit lets
+/// `mouseDownCanMoveWindow` views pass the drag through to the window frame.
+private final class DraggableSidebarVisualEffectView: NSVisualEffectView {
+    override var mouseDownCanMoveWindow: Bool { true }
+}
+
 private struct CommunicationSidebarMaterial: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let effectView = NSVisualEffectView()
+        let effectView = DraggableSidebarVisualEffectView()
         configure(effectView)
         return effectView
     }
@@ -224,6 +230,25 @@ private struct CommunicationModuleFloatingCard: View {
 }
 
 extension View {
+    /// Adds a transparent background layer that drags the window, so headers
+    /// and other empty regions behave like real title-bar space. Interactive
+    /// controls stacked on top keep priority because this lives in
+    /// `background`. Falls back to the sidebar material's
+    /// `mouseDownCanMoveWindow` on macOS 14.
+    @ViewBuilder
+    func communicationWindowDragRegion() -> some View {
+        if #available(macOS 15.0, *) {
+            background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(WindowDragGesture())
+                    .allowsWindowActivationEvents(true)
+            }
+        } else {
+            self
+        }
+    }
+
     /// Uses the same quiet, rounded selection treatment as the Settings sidebar.
     func communicationSelectionHighlight(_ isSelected: Bool) -> some View {
         padding(.horizontal, 8)

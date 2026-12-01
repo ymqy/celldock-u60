@@ -339,6 +339,20 @@ struct U60AudioStatus: Decodable, Equatable {
     }
 }
 
+/// Router WAN (cellular data) state from the `cell-hub` payload.
+struct U60WANInfo: Decodable, Equatable {
+    var up: Bool?
+    var ipv6_up: Bool?
+    var pending: Bool?
+    var device: String?
+    var ipv4_address: String?
+    var ipv6_address: String?
+    var rx_bytes: UInt64?
+    var tx_bytes: UInt64?
+    var rx_speed: Double?
+    var tx_speed: Double?
+}
+
 struct U60CellHubPayload: Decodable, Equatable {
     var sim: U60SIMInfo?
     var radio: [String: U60JSONValue]?
@@ -347,9 +361,10 @@ struct U60CellHubPayload: Decodable, Equatable {
     var call_seq: UInt64?
     var audio: U60AudioStatus?
     var device: U60DeviceInfo? = nil
+    var wan: U60WANInfo? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case sim, radio, ims, calls, call_seq, audio, device
+        case sim, radio, ims, calls, call_seq, audio, device, wan
     }
 
     init(
@@ -359,7 +374,8 @@ struct U60CellHubPayload: Decodable, Equatable {
         calls: [U60VoiceCallItem]? = nil,
         call_seq: UInt64? = nil,
         audio: U60AudioStatus? = nil,
-        device: U60DeviceInfo? = nil
+        device: U60DeviceInfo? = nil,
+        wan: U60WANInfo? = nil
     ) {
         self.sim = sim
         self.radio = radio
@@ -368,6 +384,7 @@ struct U60CellHubPayload: Decodable, Equatable {
         self.call_seq = call_seq
         self.audio = audio
         self.device = device
+        self.wan = wan
     }
 }
 
@@ -873,6 +890,14 @@ actor U60APIClient {
     func markSMSRead(ids: [String]) async throws {
         let body = try jsonBody(["ids": ids])
         try await requestVoid(method: "POST", path: "/api/sms/read", body: body, authenticated: true)
+    }
+
+    /// Enable or disable the router's cellular WAN data connection.
+    func setWANEnabled(_ enabled: Bool) async throws {
+        let body = try jsonBody(["enabled": enabled])
+        try await requestVoid(
+            method: "POST", path: "/api/voice/wan", body: body, authenticated: true, timeout: 6.0
+        )
     }
 
     func setNetworkMode(_ netSelect: String) async throws {

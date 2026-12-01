@@ -1948,6 +1948,9 @@
 "修改" = "Modifier";
 
 /* U60 wireless (ZTE U60 Pro) */
+"仅保留局域网通话与短信，开启后恢复蜂窝数据" = "Conserve uniquement les appels et SMS en réseau local ; activez pour rétablir les données cellulaires";
+"正在等待路由器蜂窝数据连接" = "En attente de la connexion de données cellulaires du routeur";
+"已更新 U60 蜂窝网络设置。" = "Paramètres réseau cellulaire U60 mis à jour.";
 "ZTE 5G 无线网关" = "Passerelle sans fil ZTE 5G";
 "U60A UDP 语音桥 (G.711 µ-law)" = "Pont vocal UDP U60A (G.711 µ-law)";
 "局域网无线直连" = "Liaison sans fil LAN directe";

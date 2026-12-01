@@ -557,6 +557,7 @@ private struct CommunicationRailView: View {
         .frame(width: CommunicationUI.railWidth)
         .frame(maxHeight: .infinity)
         .communicationSidebarMaterial()
+        .communicationWindowDragRegion()
     }
 
     private func railButton(
@@ -633,6 +634,7 @@ private struct RecentCallsView: View {
             }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
+                .communicationWindowDragRegion()
 
             CommunicationGlassTabs(
                 items: [(false, "全部"), (true, "未接来电")],
@@ -915,6 +917,7 @@ private struct RecentCallDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .communicationWindowDragRegion()
         .accessibilityElement(children: .combine)
         .accessibilityLabel(L10n.tr("%@，%@", directionLabel(record), displayName(record)))
     }

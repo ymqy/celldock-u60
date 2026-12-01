@@ -39,7 +39,7 @@ struct CellularModuleSummary: Identifiable, Equatable {
     }
 
     var isDataEligible: Bool {
-        isCommunicationEligible && modem.usbNetMode == 1
+        isCommunicationEligible && (id == .u60Wireless || modem.usbNetMode == 1)
     }
 
     /// "卡槽 n" for dual-slot modules; nil keeps single-slot modules unchanged.

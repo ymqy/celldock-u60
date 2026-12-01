@@ -2,14 +2,6 @@ import Combine
 import Foundation
 import Security
 
-// MARK: - Module identity
-
-extension CellularModuleID {
-    /// Wireless (Wi-Fi / LAN) ZTE U60 Pro module reached through `zte-agent`.
-    /// Distinct from any USB module; it is communication-only, never data-eligible.
-    static let u60Wireless = CellularModuleID(rawValue: "u60-wireless")
-}
-
 // MARK: - Endpoint configuration
 
 enum U60EndpointMode: String, CaseIterable, Codable, Equatable {

@@ -135,9 +135,13 @@ struct CellDockSettingsView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text(L10n.tr("设置"))
-                        .font(.appTitle)
-                        .padding(.horizontal, 14)
+                    HStack {
+                        Text(L10n.tr("设置"))
+                            .font(.appTitle)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .communicationWindowDragRegion()
 
                     settingsSidebarGroup(
                         L10n.tr("偏好设置"),

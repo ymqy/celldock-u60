@@ -366,7 +366,8 @@ do {
         isPrimaryData: false
     )
     check(summary.isCommunicationEligible, "isCommunicationEligible == true")
-    check(!summary.isDataEligible, "isDataEligible == false")
+    // U60 routes data through the router itself: no USB ECM net-mode gate.
+    check(summary.isDataEligible, "U60 isDataEligible == true")
 
     // CallSnapshot.canDial
     var call = CallSnapshot(moduleID: .u60Wireless)
@@ -838,6 +839,338 @@ do {
         checkEqual(requests[3].value(forHTTPHeaderField: "Authorization"), "Bearer tok-fresh", "retry uses fresh token")
     }
     U60MockURLProtocol.clearHandler()
+}
+
+// MARK: - Router WAN JSON decoding
+
+do {
+    let full = try JSONDecoder().decode(
+        U60CellHubPayload.self,
+        from: Data(#"{"sim":{"ready":true},"wan":{"up":true,"ipv6_up":false,"pending":false,"device":"rmnet0","ipv4_address":"10.0.0.5","ipv6_address":"2400:1234::5","rx_bytes":1000,"tx_bytes":2000,"rx_speed":12500000.0,"tx_speed":2500000.0}}"#.utf8)
+    )
+    checkEqual(full.wan?.up, true, "wan.up decodes")
+    checkEqual(full.wan?.ipv6_up, false, "wan.ipv6_up decodes")
+    checkEqual(full.wan?.pending, false, "wan.pending decodes")
+    checkEqual(full.wan?.device, "rmnet0", "wan.device decodes")
+    checkEqual(full.wan?.ipv4_address, "10.0.0.5", "wan.ipv4_address decodes")
+    checkEqual(full.wan?.rx_speed, 12_500_000.0, "wan.rx_speed decodes")
+    checkEqual(full.wan?.tx_speed, 2_500_000.0, "wan.tx_speed decodes")
+
+    // Payloads without the wan key keep decoding unchanged.
+    let legacy = try JSONDecoder().decode(
+        U60CellHubPayload.self,
+        from: Data(#"{"sim":{"ready":true}}"#.utf8)
+    )
+    checkEqual(legacy.wan, nil, "missing wan -> nil")
+}
+
+// MARK: - setWANEnabled request (URLProtocol mock)
+
+do {
+    let baseURL = URL(string: "http://u60.mock.localhost:53110")!
+    U60MockURLProtocol.setHandler { request in
+        switch request.url?.path {
+        case "/api/auth/login":
+            return (200, Data(#"{"ok":true,"data":{"token":"tok-wan"},"error":null}"#.utf8))
+        case "/api/voice/wan":
+            return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+        default:
+            return (404, Data(#"{"ok":false,"error":"not found"}"#.utf8))
+        }
+    }
+    let client = U60APIClient(
+        candidatesProvider: { [baseURL] },
+        passwordProvider: { "unit-test-secret" },
+        sessionConfiguration: .u60Mock()
+    )
+    let done = DispatchSemaphore(value: 0)
+    var callError: Error?
+    Task.detached {
+        do {
+            try await client.setWANEnabled(true)
+            try await client.setWANEnabled(false)
+        } catch {
+            callError = error
+        }
+        done.signal()
+    }
+    check(done.wait(timeout: .now() + 10) == .success, "setWANEnabled completes within timeout")
+    check(callError == nil, "setWANEnabled succeeds: \(String(describing: callError))")
+
+    let wanRequests = U60MockURLProtocol.recordedRequests().filter { $0.url?.path == "/api/voice/wan" }
+    checkEqual(wanRequests.count, 2, "two /api/voice/wan requests")
+    if wanRequests.count == 2 {
+        checkEqual(wanRequests[0].httpMethod, "POST", "wan toggle uses POST")
+        checkEqual(
+            wanRequests[0].value(forHTTPHeaderField: "Authorization"), "Bearer tok-wan",
+            "wan toggle is authenticated"
+        )
+        let on = U60MockURLProtocol.body(of: wanRequests[0])
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        checkEqual(on?["enabled"] as? Bool, true, "enable body {\"enabled\":true}")
+        let off = U60MockURLProtocol.body(of: wanRequests[1])
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        checkEqual(off?["enabled"] as? Bool, false, "disable body {\"enabled\":false}")
+    }
+    U60MockURLProtocol.clearHandler()
+}
+
+// MARK: - U60NetworkBridge.makeStatus
+
+do {
+    let iface = U60LocalInterfaceSnapshot(
+        bsdName: "en5",
+        localIPv4: "192.168.0.2",
+        localIPv6: "fd00:60::2",
+        serviceID: "service-u60",
+        serviceName: "USB 10/100/1000 LAN",
+        higherPriorityServiceName: nil,
+        isPrioritized: true,
+        isDemoted: false,
+        isSystemPrimary: true
+    )
+    let wanUp = U60WANInfo(
+        up: true, ipv6_up: nil, pending: nil, device: "rmnet0",
+        ipv4_address: "10.0.0.5", ipv6_address: nil,
+        rx_bytes: nil, tx_bytes: nil, rx_speed: nil, tx_speed: nil
+    )
+    let wanDown = U60WANInfo(
+        up: false, ipv6_up: nil, pending: nil, device: nil,
+        ipv4_address: nil, ipv6_address: nil, rx_bytes: nil, tx_bytes: nil, rx_speed: nil, tx_speed: nil
+    )
+
+    // preferred: WAN up + prioritized service -> fully active data status.
+    let preferred = U60NetworkBridge.makeStatus(mode: .preferred, wan: wanUp, localInterface: iface)
+    checkEqual(preferred.bsdName, "en5", "preferred bsdName")
+    checkEqual(preferred.serviceName, "USB 10/100/1000 LAN", "preferred serviceName")
+    checkEqual(preferred.isEnabled, true, "preferred isEnabled")
+    checkEqual(preferred.isActive, true, "preferred isActive")
+    checkEqual(preferred.isLinkActive, true, "preferred isLinkActive")
+    checkEqual(preferred.isHardwarePresent, true, "preferred isHardwarePresent")
+    checkEqual(preferred.isPrioritized, true, "preferred isPrioritized")
+    checkEqual(preferred.isDemoted, false, "preferred isDemoted")
+    checkEqual(preferred.isSystemPrimary, true, "preferred isSystemPrimary")
+    checkEqual(preferred.ipv4Address, "10.0.0.5", "preferred ipv4Address from wan")
+    checkEqual(preferred.ipv4Router, "192.168.0.1", "preferred ipv4Router")
+
+    // standby: WAN toggled off -> link present but data inactive.
+    var demotedIface = iface
+    demotedIface.isPrioritized = false
+    demotedIface.isDemoted = true
+    demotedIface.isSystemPrimary = false
+    let standby = U60NetworkBridge.makeStatus(mode: .standby, wan: wanDown, localInterface: demotedIface)
+    checkEqual(standby.isEnabled, false, "standby isEnabled false while WAN off")
+    checkEqual(standby.isActive, false, "standby isActive false")
+    checkEqual(standby.isLinkActive, true, "standby keeps link active while interface exists")
+    checkEqual(standby.isHardwarePresent, true, "standby isHardwarePresent")
+    checkEqual(standby.isDemoted, true, "standby reflects demotion")
+    checkEqual(standby.isPrioritized, false, "standby not prioritized")
+
+    // off: no WAN info, no local interface -> everything inactive.
+    let off = U60NetworkBridge.makeStatus(mode: .off, wan: nil, localInterface: nil)
+    checkEqual(off.isEnabled, false, "off isEnabled false")
+    checkEqual(off.isActive, false, "off isActive false")
+    checkEqual(off.isLinkActive, false, "off isLinkActive false")
+    checkEqual(off.isHardwarePresent, false, "off isHardwarePresent false")
+    checkEqual(off.isDemoted, false, "off isDemoted false")
+    checkEqual(off.ipv4Address, nil, "off has no ipv4Address")
+}
+
+// MARK: - networksetup -listnetworkserviceorder parser
+
+do {
+    let output = """
+    An asterisk (*) denotes a service that is disabled or unconfigured.
+
+    (1) Thunderbolt Bridge
+    (Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+    (2) USB 10/100/1000 LAN
+    (Hardware Port: USB 10/100/1000 LAN, Device: en5)
+
+    (3) Wi-Fi
+    (Hardware Port: Wi-Fi, Device: en0)
+
+    (*) iPhone USB
+    (Hardware Port: iPhone USB, Device: en8)
+    """
+    let entries = U60NetworkBridge.parseNetworkServiceOrder(output)
+    checkEqual(entries.count, 4, "four service entries parsed")
+    if entries.count == 4 {
+        checkEqual(entries[0].name, "Thunderbolt Bridge", "first service name")
+        checkEqual(entries[0].bsdName, "bridge0", "first service device")
+        checkEqual(entries[0].enabled, true, "first service enabled")
+        checkEqual(entries[1].name, "USB 10/100/1000 LAN", "second service name")
+        checkEqual(entries[1].bsdName, "en5", "second service device")
+        checkEqual(entries[2].name, "Wi-Fi", "third service name")
+        checkEqual(entries[3].name, "iPhone USB", "disabled entry keeps its name")
+        checkEqual(entries[3].enabled, false, "(*) marks a disabled service")
+        checkEqual(entries[3].bsdName, "en8", "disabled entry keeps its device")
+    }
+}
+
+// MARK: - isDataEligible for USB modules
+
+do {
+    var usbSnapshot = ModemSnapshot()
+    usbSnapshot.state = .connected
+    usbSnapshot.simState = .ready
+    let usbSummary = CellularModuleSummary(
+        id: .compatibilityPrimary,
+        displayName: "RM520N",
+        modem: usbSnapshot,
+        network: CellularNetworkStatus(),
+        cardKind: .physicalSIM,
+        isActiveSession: true,
+        isPrimaryData: false
+    )
+    check(!usbSummary.isDataEligible, "USB module without ECM net-mode is not data eligible")
+    usbSnapshot.usbNetMode = 1
+    let ecmSummary = CellularModuleSummary(
+        id: .compatibilityPrimary,
+        displayName: "RM520N",
+        modem: usbSnapshot,
+        network: CellularNetworkStatus(),
+        cardKind: .physicalSIM,
+        isActiveSession: true,
+        isPrimaryData: false
+    )
+    check(ecmSummary.isDataEligible, "USB module with ECM net-mode 1 is data eligible")
+}
+
+// MARK: - 0ms dial optimistic UI (U60ModemSession)
+
+final class U60DialTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _callsActive = false
+    private var _dialFails = false
+    var callsActive: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _callsActive }
+        set { lock.lock(); _callsActive = newValue; lock.unlock() }
+    }
+    var dialFails: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _dialFails }
+        set { lock.lock(); _dialFails = newValue; lock.unlock() }
+    }
+}
+
+do {
+    let suiteName = "com.celldock.u60.dialtest.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    // The top-level script body runs on the main thread but is not
+    // main-actor-isolated; the whole session test touches @MainActor state.
+    MainActor.assumeIsolated {
+    let store = U60ConfigStore(defaults: defaults, environment: ["CELLDOCK_U60_ENABLED": "1"])
+    var config = store.config
+    config.isEnabled = true
+    config.endpointMode = .custom
+    config.customBaseURL = "http://u60.mock.localhost:53111"
+    store.updateConfig(config)
+
+    let state = U60DialTestState()
+    let dialReached = DispatchSemaphore(value: 0)
+    let dialRelease = DispatchSemaphore(value: 0)
+    U60MockURLProtocol.setHandler { request in
+        switch request.url?.path {
+        case "/api/auth/login":
+            return (200, Data(#"{"ok":true,"data":{"token":"tok-dial"},"error":null}"#.utf8))
+        case "/api/voice/dial":
+            if state.dialFails {
+                return (500, Data(#"{"ok":false,"error":"dial rejected"}"#.utf8))
+            }
+            dialReached.signal()
+            _ = dialRelease.wait(timeout: .now() + 8)
+            return (200, Data(#"{"ok":true,"data":{"port":9091,"key":"00112233445566778899aabbccddeeff","codec":"U60A","sample_rate":8000,"frame_ms":20},"error":null}"#.utf8))
+        case "/api/voice/cell-hub":
+            if state.callsActive {
+                return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"calls":[{"index":0,"direction":"mo","state":"active","number":"10001"}],"call_seq":5},"error":null}"#.utf8))
+            }
+            return (200, Data(#"{"ok":true,"data":{"sim":{"ready":true},"call_seq":1},"error":null}"#.utf8))
+        default:
+            return (200, Data(#"{"ok":true,"data":null,"error":null}"#.utf8))
+        }
+    }
+
+    let session = U60ModemSession(configStore: store)
+    session.clientSessionConfigurationOverride = .u60Mock()
+    var snapshots: [CallSnapshot] = []
+    session.onCallSnapshot = { snapshots.append($0) }
+    session.start()
+
+    func pumpUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+
+    // (a) Optimistic dial: `.dialing` appears while the request is still held.
+    var dialResult: ModemActionResult?
+    session.dial("10001") { dialResult = $0 }
+    pumpUntil { snapshots.contains { $0.phase == .dialing } }
+    let optimistic = snapshots.first { $0.phase == .dialing }
+    check(optimistic != nil, "optimistic .dialing snapshot published before network round-trip")
+    checkEqual(optimistic?.startedAt, nil, "dialing snapshot has no startedAt")
+    checkEqual(optimistic?.number, "10001", "dialing snapshot carries the dialed number")
+    checkEqual(optimistic?.direction, .outgoing, "dialing snapshot is outgoing")
+    check(dialReached.wait(timeout: .now() + 3) == .success, "dial request reached the router mock")
+    check(dialResult == nil, "dial completion still pending while the request is held")
+
+    // (b) Router confirms the call active: startedAt starts ticking.
+    state.callsActive = true
+    dialRelease.signal()
+    pumpUntil { snapshots.contains { $0.phase == .active } }
+    let active = snapshots.filter { $0.phase == .active }.last
+    check(active != nil, "active snapshot once the router reports the call")
+    check(active?.startedAt != nil, "startedAt set only when the call is active")
+    pumpUntil { dialResult != nil }
+    check(dialResult != nil, "dial completion delivered after the held request finished")
+    if case .failure(let message)? = dialResult {
+        check(false, "dial succeeded: \(message)")
+    }
+    let dialRequest = U60MockURLProtocol.recordedRequests().first { $0.url?.path == "/api/voice/dial" }
+    let dialBody = dialRequest.flatMap { U60MockURLProtocol.body(of: $0) }
+        .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+    checkEqual(dialBody?["number"] as? String, "10001", "dial body carries the number")
+
+    // (c) Empty number: immediate failure, no optimistic `.dialing` state.
+    let snapshotsBeforeEmpty = snapshots.count
+    var emptyResult: ModemActionResult?
+    session.dial("   ") { emptyResult = $0 }
+    pumpUntil(2) { emptyResult != nil }
+    if case .failure(let message)? = emptyResult {
+        checkEqual(message, "号码为空", "empty number fails with 号码为空")
+    } else {
+        check(false, "empty number dial fails: \(String(describing: emptyResult))")
+    }
+    check(
+        !snapshots.dropFirst(snapshotsBeforeEmpty).contains { $0.phase == .dialing },
+        "empty number never publishes optimistic dialing"
+    )
+
+    // (d) API failure: the optimistic `.dialing` state rolls back to idle.
+    state.callsActive = false
+    state.dialFails = true
+    var failedResult: ModemActionResult?
+    session.dial("10002") { failedResult = $0 }
+    pumpUntil(5) { failedResult != nil }
+    if case .failure? = failedResult {
+        // expected: the HTTP 500 surfaces as a failure
+    } else {
+        check(false, "failed dial surfaces an error: \(String(describing: failedResult))")
+    }
+    pumpUntil(3) { snapshots.last?.phase == .idle }
+    checkEqual(snapshots.last?.phase, .idle, "optimistic dialing rolls back to idle on API failure")
+    checkEqual(snapshots.last?.number, nil, "rollback clears the number")
+    checkEqual(snapshots.last?.startedAt, nil, "rollback clears startedAt")
+
+    var shutdownDone = false
+    session.shutdown { _ in shutdownDone = true }
+    pumpUntil(5) { shutdownDone }
+    check(shutdownDone, "session shuts down")
+    U60MockURLProtocol.clearHandler()
+    defaults.removePersistentDomain(forName: suiteName)
+    }
 }
 
 // MARK: - summary

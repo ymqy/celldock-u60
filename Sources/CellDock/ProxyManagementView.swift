@@ -50,6 +50,7 @@ struct ProxyManagementView: View {
                 .disabled(availableModules.isEmpty)
             }
             .padding(16)
+            .communicationWindowDragRegion()
 
             if availableModules.isEmpty && store.configurations.isEmpty {
                 ContentUnavailableView(

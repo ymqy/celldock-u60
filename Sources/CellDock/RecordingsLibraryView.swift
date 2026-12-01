@@ -83,6 +83,7 @@ struct RecordingsLibraryView: View {
                 .communicationSearchField()
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
+                .communicationWindowDragRegion()
 
             CommunicationGlassTabs(
                 items: [(0, "全部"), (1, "呼入"), (2, "呼出")],

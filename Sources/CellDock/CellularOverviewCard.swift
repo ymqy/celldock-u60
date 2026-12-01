@@ -31,6 +31,14 @@ struct CellularOverviewCard: View {
         moduleID ?? appState.primaryDataModuleID
     }
 
+    /// True when this card shows the ZTE U60 Pro router rather than a USB
+    /// ECM modem; U60 data flows through the router itself, so every
+    /// CDC‑ECM-specific gate must be bypassed.
+    private var isU60WirelessModule: Bool {
+        resolvedModuleID == .u60Wireless
+            || displayedModem.usbIdentity == U60SnapshotMapper.usbIdentity
+    }
+
     private var displayedNetwork: CellularNetworkStatus {
         resolvedModuleID.map(appState.networkStatus(for:)) ?? appState.network
     }
@@ -575,7 +583,11 @@ struct CellularOverviewCard: View {
     }
 
     private var canChangeNetworkMode: Bool {
-        displayedNetwork.isEnabled || (
+        if isU60WirelessModule {
+            // The U60 toggle only flips the router WAN; no ECM net-mode gate.
+            return displayedNetwork.isEnabled || displayedModem.isConnected
+        }
+        return displayedNetwork.isEnabled || (
             displayedModem.isConnected
                 && displayedModem.usbNetMode == 1
                 && displayedNetwork.isHardwarePresent
@@ -583,7 +595,7 @@ struct CellularOverviewCard: View {
     }
 
     private var needsECMConfiguration: Bool {
-        displayedModem.isConnected && displayedModem.usbNetMode != 1
+        !isU60WirelessModule && displayedModem.isConnected && displayedModem.usbNetMode != 1
     }
 
     private var showsPriorityWarning: Bool {
@@ -649,11 +661,15 @@ struct CellularOverviewCard: View {
     private var networkConnectionDetail: String {
         switch displayedConnectionState {
         case .disabled:
-            return L10n.tr("开启后建立 CDC‑ECM 数据连接")
+            return isU60WirelessModule
+                ? L10n.tr("仅保留局域网通话与短信，开启后恢复蜂窝数据")
+                : L10n.tr("开启后建立 CDC‑ECM 数据连接")
         case .waitingForModem:
             return L10n.tr("模组就绪后自动检查网络接口")
         case .starting:
-            return L10n.tr("正在等待 ECM 链路与 DHCP 地址")
+            return isU60WirelessModule
+                ? L10n.tr("正在等待路由器蜂窝数据连接")
+                : L10n.tr("正在等待 ECM 链路与 DHCP 地址")
         case let .linkDown(isRetrying):
             return isRetrying
                 ? L10n.tr("ECM 载波未建立，正在自动重试")

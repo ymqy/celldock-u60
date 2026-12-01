@@ -252,6 +252,7 @@ struct SIMManagementView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
             .padding(.bottom, 12)
+            .communicationWindowDragRegion()
 
             Divider()
 
@@ -522,6 +523,7 @@ struct SIMManagementView: View {
                 }
             }
         }
+        .communicationWindowDragRegion()
         .accessibilityElement(children: .combine)
         .accessibilityLabel(selectedModule?.accessibilitySummary ?? L10n.tr("模组详情"))
     }
@@ -1269,6 +1271,13 @@ struct SIMManagementView: View {
     }
 
     private func refreshOverviewThroughput() {
+        // The router reports its own cellular rx/tx speeds; prefer them over
+        // the Mac-side LAN interface counters (which also carry LAN traffic).
+        if isU60WirelessModule, let routerThroughput = appState.u60RouterThroughput {
+            previousOverviewCounters = nil
+            overviewThroughput = routerThroughput
+            return
+        }
         guard let interfaceName = selectedNetwork.bsdName,
               let current = NetworkInterfaceCounterReader.read(interfaceName: interfaceName) else {
             previousOverviewCounters = nil
@@ -2248,11 +2257,15 @@ struct SIMManagementView: View {
     private var networkDetailText: String {
         switch selectedConnectionState {
         case .disabled:
-            return L10n.tr("当前没有启用蜂窝数据；请通过顶部地球按钮选择")
+            return isU60WirelessModule
+                ? L10n.tr("仅保留局域网通话与短信，开启后恢复蜂窝数据")
+                : L10n.tr("当前没有启用蜂窝数据；请通过顶部地球按钮选择")
         case .waitingForModem:
             return L10n.tr("模块就绪后自动建立蜂窝数据连接")
         case .starting:
-            return L10n.tr("正在等待 ECM 链路与网络地址")
+            return isU60WirelessModule
+                ? L10n.tr("正在等待路由器蜂窝数据连接")
+                : L10n.tr("正在等待 ECM 链路与网络地址")
         case let .linkDown(isRetrying):
             return isRetrying
                 ? L10n.tr("ECM 载波未建立，正在自动重试")

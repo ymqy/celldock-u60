@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CellDockNetworkIPC)
+import CellDockNetworkIPC
+#endif
 
 // MARK: - Cross-layer communication protocol
 
@@ -207,6 +210,19 @@ final class U60ModemSession: CellularModemSessionProtocol {
     var onCallSnapshot: ((CallSnapshot) -> Void)?
     var onRadioNetSelect: ((String?) -> Void)?
     var onLastError: ((String?) -> Void)?
+    /// Router cellular-data status, published on `.main` with every poll.
+    var onNetworkStatus: ((CellularNetworkStatus) -> Void)?
+    /// Router WAN throughput (rx/tx speeds reported by zte-agent).
+    var onRouterThroughput: ((NetworkThroughput?) -> Void)?
+    /// Whether the router's cellular WAN link is up (`up` or `ipv6_up`).
+    var onRouterWANUp: ((Bool?) -> Void)?
+    /// Supplies the user's current data-network mode for `.u60Wireless` so
+    /// `makeStatus` can reflect it without an `AppState` back-reference.
+    var currentModeProvider: (() -> CellularNetworkMode)?
+
+    /// Test seam: URLSession configuration injected into the internally built
+    /// `U60APIClient` (production leaves this nil → ephemeral configuration).
+    var clientSessionConfigurationOverride: URLSessionConfiguration?
 
     private let configStore: U60ConfigStore
     private var client: U60APIClient?
@@ -237,6 +253,12 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private var isMuted = false
     private var lastCallSeq: UInt64?
 
+    /// After a local dial, the router's `calls` list lags behind; keep showing
+    /// the optimistic `.dialing` state until the line appears or the grace
+    /// window expires.
+    private var dialingGraceUntil: Date = .distantPast
+    private var isSyncingSMS = false
+
     /// After a local hang-up, stale `cell-hub` snapshots in flight (or a line
     /// still `releasing`) must not bounce the call UI back open.
     private var hangupSuppressUntil: Date = .distantPast
@@ -266,6 +288,9 @@ final class U60ModemSession: CellularModemSessionProtocol {
         audioTransport.stop { }
         Task { [weak self] in await self?.stopAudioBridgeQuietly() }
         publishCall(idle: true)
+        onNetworkStatus?(CellularNetworkStatus())
+        onRouterThroughput?(nil)
+        onRouterWANUp?(nil)
     }
 
     // Protocol requirement: nonisolated, hops to the main actor for state.
@@ -278,6 +303,9 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.started = false
             self.pollTask?.cancel()
             self.pollTask = nil
+            self.onNetworkStatus?(CellularNetworkStatus())
+            self.onRouterThroughput?(nil)
+            self.onRouterWANUp?(nil)
             let transport = self.audioTransport
             weak let weakSession = self
             transport.stop {
@@ -307,7 +335,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
         let password = U60Keychain.loadPassword()
         client = U60APIClient(
             candidatesProvider: { candidates },
-            passwordProvider: { password }
+            passwordProvider: { password },
+            sessionConfiguration: clientSessionConfigurationOverride
         )
         clientConfigSignature = Self.clientSignature(
             candidates: candidates, password: password, isEnabled: config.isEnabled
@@ -329,7 +358,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
         }
         let rebuilt = U60APIClient(
             candidatesProvider: { candidates },
-            passwordProvider: { password }
+            passwordProvider: { password },
+            sessionConfiguration: clientSessionConfigurationOverride
         )
         client = rebuilt
         clientConfigSignature = signature
@@ -354,7 +384,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            let interval = inFastPollWindow ? 0.35 : 1.2
+            let interval = inFastPollWindow ? 0.25 : 0.45
             let smsInterval = 6.0
             let forceSMS = Date().timeIntervalSince(lastSMSSyncAt) >= smsInterval
             await pollOnce(forceSMS: forceSMS)
@@ -389,8 +419,18 @@ final class U60ModemSession: CellularModemSessionProtocol {
         } catch {
             publishLastError(error.localizedDescription)
         }
-        if forceSMS {
-            await syncSMS(client: client)
+        if forceSMS, !isSyncingSMS {
+            // Never delay the next call poll behind the (slower) SMS list:
+            // sync concurrently with an in-flight guard.
+            isSyncingSMS = true
+            Task { @MainActor [weak self] in
+                guard let self, self.started else {
+                    self?.isSyncingSMS = false
+                    return
+                }
+                await self.syncSMS(client: client)
+                self.isSyncingSMS = false
+            }
         }
     }
 
@@ -418,6 +458,25 @@ final class U60ModemSession: CellularModemSessionProtocol {
         let netSelect = U60SnapshotMapper.radioString(payload.radio, key: "net_select")
         publishRadioNetSelect(netSelect)
 
+        // Cellular data status derived from the router WAN + the local route.
+        let mode = currentModeProvider?() ?? .standby
+        publishRouterWANUp(payload.wan.map { ($0.up == true) || ($0.ipv6_up == true) })
+        publishNetworkStatus(
+            U60NetworkBridge.makeStatus(
+                mode: mode,
+                wan: payload.wan,
+                localInterface: U60NetworkBridge.resolveLocalInterface(endpointURL: baseURL)
+            )
+        )
+        if let rx = payload.wan?.rx_speed, let tx = payload.wan?.tx_speed {
+            publishRouterThroughput(NetworkThroughput(
+                downloadBytesPerSecond: max(0, rx),
+                uploadBytesPerSecond: max(0, tx)
+            ))
+        } else {
+            publishRouterThroughput(nil)
+        }
+
         // Calls.
         let calls = payload.calls ?? []
         if let seq = payload.call_seq {
@@ -443,6 +502,17 @@ final class U60ModemSession: CellularModemSessionProtocol {
         let sorted = calls.sorted { $0.index < $1.index }
         let activeCall = sorted.first { U60SnapshotMapper.makeCallPhase(from: $0.state) != .idle } ?? sorted.first
 
+        if activeCall == nil,
+           Date() < dialingGraceUntil,
+           currentCallPhase == .dialing || currentCallPhase == .alerting {
+            // The router has not registered our outgoing call yet; keep the
+            // optimistic dialing state instead of flickering back to idle.
+            return
+        }
+        if activeCall != nil {
+            dialingGraceUntil = .distantPast
+        }
+
         let previousPhase = currentCallPhase
         if let activeCall {
             var phase = U60SnapshotMapper.makeCallPhase(from: activeCall.state)
@@ -460,7 +530,9 @@ final class U60ModemSession: CellularModemSessionProtocol {
             case "mt": currentCallDirection = .incoming
             default: break
             }
-            if currentCallStartedAt == nil, phase != .idle { currentCallStartedAt = Date() }
+            // The call timer only starts once the call is truly active; a
+            // dialing / alerting / ringing call must not tick yet.
+            if currentCallStartedAt == nil, phase == .active { currentCallStartedAt = Date() }
         } else {
             currentCallPhase = .idle
             currentCallNumber = nil
@@ -577,6 +649,21 @@ final class U60ModemSession: CellularModemSessionProtocol {
         DispatchQueue.main.async { callback?(message) }
     }
 
+    private func publishNetworkStatus(_ status: CellularNetworkStatus) {
+        let callback = onNetworkStatus
+        DispatchQueue.main.async { callback?(status) }
+    }
+
+    private func publishRouterThroughput(_ throughput: NetworkThroughput?) {
+        let callback = onRouterThroughput
+        DispatchQueue.main.async { callback?(throughput) }
+    }
+
+    private func publishRouterWANUp(_ isUp: Bool?) {
+        let callback = onRouterWANUp
+        DispatchQueue.main.async { callback?(isUp) }
+    }
+
     // MARK: CellularModemSessionProtocol
     //
     // All requirements are `nonisolated` because the protocol is not
@@ -645,23 +732,43 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 return
             }
             let number = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.lastCallActivityAt = Date()
+            guard !number.isEmpty else {
+                DispatchQueue.main.async { completion(.failure("号码为空")) }
+                return
+            }
             guard let client = self.ensureClient() else {
                 DispatchQueue.main.async { completion(.failure("U60 not connected")) }; return
             }
+            // 0ms instant dial UI: flip to `.dialing` synchronously before
+            // any network round-trip; roll back below if the request fails.
+            self.hangupSuppressUntil = .distantPast
+            self.answeredGraceUntil = .distantPast
+            self.dialingGraceUntil = Date().addingTimeInterval(6.0)
+            self.lastCallActivityAt = Date()
+            self.currentCallPhase = .dialing
+            self.currentCallDirection = .outgoing
+            self.currentCallNumber = number
+            self.currentCallStartedAt = nil
+            self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
+            self.wakePollLoop()
             do {
                 let result = try await client.dial(number: number)
                 self.audioDescriptor = result.descriptor
                 self.currentAudioBaseURL = result.baseURL
                 self.lastBaseURL = result.baseURL
-                self.currentCallDirection = .outgoing
-                self.currentCallNumber = number
-                self.currentCallStartedAt = self.currentCallStartedAt ?? Date()
                 self.lastCallActivityAt = Date()
+                // Keep `currentCallStartedAt` nil while `.dialing`; the timer
+                // starts only once `updateCallState` observes `.active`.
                 self.startAudioTransport(descriptor: result.descriptor, baseURL: result.baseURL)
                 self.wakePollLoop()
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
+                self.dialingGraceUntil = .distantPast
+                self.currentCallPhase = .idle
+                self.currentCallDirection = nil
+                self.currentCallNumber = nil
+                self.currentCallStartedAt = nil
+                self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
             }
         }
@@ -856,6 +963,31 @@ final class U60ModemSession: CellularModemSessionProtocol {
                 DispatchQueue.main.async { completion(.success(nil)) }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error.localizedDescription)) }
+            }
+        }
+    }
+
+    /// Apply the user's cellular data-network mode for this wireless module:
+    /// toggles the router WAN and (best-effort) the macOS service order, then
+    /// refreshes the status immediately.
+    func setDataNetworkMode(_ mode: CellularNetworkMode, completion: @escaping (Result<Void, Error>) -> Void) {
+        Task { @MainActor [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(.failure(U60APIError.noCandidates)) }
+                return
+            }
+            guard let client = self.ensureClient() else {
+                DispatchQueue.main.async {
+                    completion(.failure(U60APIError.transport("U60 not connected")))
+                }
+                return
+            }
+            do {
+                try await U60NetworkBridge.applyMode(mode, endpointURL: self.lastBaseURL, client: client)
+                await self.pollOnce(forceSMS: false)
+                DispatchQueue.main.async { completion(.success(())) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
             }
         }
     }

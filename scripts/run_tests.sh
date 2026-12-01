@@ -263,6 +263,7 @@ swiftc \
   "$ROOT/Sources/CellDock/EUICCModels.swift" \
   "$ROOT/Sources/CellDock/U60/U60ConfigStore.swift" \
   "$ROOT/Sources/CellDock/U60/U60APIClient.swift" \
+  "$ROOT/Sources/CellDock/U60/U60NetworkBridge.swift" \
   "$ROOT/Sources/CellDock/U60/U60UDPAudioTransport.swift" \
   "$ROOT/Sources/CellDock/U60/U60ModemSession.swift" \
   "$ROOT/Tests/U60SelfTests/Stubs.swift" \
@@ -271,6 +272,7 @@ swiftc \
   -framework AVFoundation \
   -framework AudioToolbox \
   -framework Security \
+  -framework SystemConfiguration \
   -o "$ROOT/.build/self-tests/U60SelfTests"
 
 "$ROOT/.build/self-tests/U60SelfTests"

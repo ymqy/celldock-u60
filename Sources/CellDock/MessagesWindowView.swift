@@ -98,6 +98,7 @@ struct MessagesWindowView: View {
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
+            .communicationWindowDragRegion()
 
             CommunicationGlassTabs(
                 items: [(false, "全部"), (true, "未读")],
@@ -369,6 +370,7 @@ private struct MessageThreadView: View {
         }
         .padding(.horizontal, 18)
         .frame(minHeight: AppMetrics.Row.header)
+        .communicationWindowDragRegion()
     }
 
     private var messageHistory: some View {
