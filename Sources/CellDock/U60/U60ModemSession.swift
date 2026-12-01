@@ -280,8 +280,8 @@ final class U60ModemSession: CellularModemSessionProtocol {
     /// just-cleared disconnected state.
     private var pollGeneration: UInt64 = 0
 
-    /// 5s-TTL cache for `U60NetworkBridge.resolveLocalInterface(endpointURL:)`
-    /// (walks system configuration; too expensive to run every poll).
+    /// 60s-TTL cache for `U60NetworkBridge.resolveLocalInterface(endpointURL:)`
+    /// (walks system configuration off the main actor; refreshed immediately on network changes).
     private var cachedLocalInterface: (baseURL: URL, snapshot: U60LocalInterfaceSnapshot, timestamp: Date)?
 
     // Last-published values for publish deduplication (see the `publish*`
@@ -451,6 +451,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
     nonisolated func refresh() {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.cachedLocalInterface = nil
             self.rebuildClient()
             await self.pollOnce(forceSMS: true)
         }
@@ -751,12 +752,14 @@ final class U60ModemSession: CellularModemSessionProtocol {
         do {
             let result = try await client.fetchCellHub(timeout: hubTimeout)
             guard pollGeneration == generation else { return }
+            let localInterface = await resolvedLocalInterface(for: result.baseURL)
+            guard pollGeneration == generation else { return }
             wasDisconnected = lastPublishedSnapshot?.isConnected != true
             consecutivePollFailures = 0
             pendingNetworkChangeProbe = false
             lastConnectedNetworkSignature = U60NetworkBridge.activePhysicalNetworkSignature().signature
             lastBaseURL = result.baseURL
-            handleCellHub(result.payload, baseURL: result.baseURL)
+            handleCellHub(result.payload, baseURL: result.baseURL, localInterface: localInterface)
             publishLastError(nil)
         } catch {
             // A network change happened while this request was in flight:
@@ -806,21 +809,32 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     // MARK: cell hub handling
 
-    /// `U60NetworkBridge.resolveLocalInterface(endpointURL:)` with a 5s TTL:
-    /// the local route/interface snapshot cannot meaningfully change between
-    /// two consecutive polls.
-    private func resolvedLocalInterface(for baseURL: URL) -> U60LocalInterfaceSnapshot {
+    /// `U60NetworkBridge.resolveLocalInterface(endpointURL:)` with a 60s
+    /// steady-state TTL (`NWPathMonitor` + `SCDynamicStore` clear
+    /// `cachedLocalInterface` in 0ms on any real network change), executed
+    /// off `@MainActor` so `SystemConfiguration` / `IOKit` queries never
+    /// block main-thread UI frames.
+    private func resolvedLocalInterface(for baseURL: URL) async -> U60LocalInterfaceSnapshot {
         if let cached = cachedLocalInterface,
            cached.baseURL == baseURL,
-           Date().timeIntervalSince(cached.timestamp) < 5.0 {
+           Date().timeIntervalSince(cached.timestamp) < 60.0 {
             return cached.snapshot
         }
-        let snapshot = U60NetworkBridge.resolveLocalInterface(endpointURL: baseURL)
-        cachedLocalInterface = (baseURL: baseURL, snapshot: snapshot, timestamp: Date())
+        let cacheGeneration = pollGeneration
+        let snapshot = await Task.detached(priority: .utility) {
+            U60NetworkBridge.resolveLocalInterface(endpointURL: baseURL)
+        }.value
+        if pollGeneration == cacheGeneration {
+            cachedLocalInterface = (baseURL: baseURL, snapshot: snapshot, timestamp: Date())
+        }
         return snapshot
     }
 
-    private func handleCellHub(_ payload: U60CellHubPayload, baseURL: URL) {
+    private func handleCellHub(
+        _ payload: U60CellHubPayload,
+        baseURL: URL,
+        localInterface: U60LocalInterfaceSnapshot
+    ) {
         let config = configStore.config
         let snapshot = U60SnapshotMapper.makeModemSnapshot(from: payload, baseURL: baseURL, config: config)
         publishSnapshot(snapshot)
@@ -835,7 +849,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
             U60NetworkBridge.makeStatus(
                 mode: mode,
                 wan: payload.wan,
-                localInterface: resolvedLocalInterface(for: baseURL)
+                localInterface: localInterface
             )
         )
         // The menu bar network speed uses `NetworkInterfaceCounterReader`
@@ -1543,7 +1557,14 @@ final class U60ModemSession: CellularModemSessionProtocol {
             }
             do {
                 let result = try await client.fetchCellHub()
-                self?.handleCellHub(result.payload, baseURL: result.baseURL)
+                if let self {
+                    let localInterface = await self.resolvedLocalInterface(for: result.baseURL)
+                    self.handleCellHub(
+                        result.payload,
+                        baseURL: result.baseURL,
+                        localInterface: localInterface
+                    )
+                }
                 DispatchQueue.main.async { completion(.success(result.payload)) }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error)) }
