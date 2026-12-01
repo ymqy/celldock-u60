@@ -13,6 +13,12 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationService()
 
     private let center = UNUserNotificationCenter.current()
+    /// Guards `hasActiveIncomingCallNotification`, which is read and cleared
+    /// from whatever thread the call state lands on. Lets `clearIncomingCall()`
+    /// skip the `removeDeliveredNotifications`/`removePendingNotificationRequests`
+    /// round-trips when no incoming-call notification is actually outstanding.
+    private let incomingCallNotificationLock = NSLock()
+    private var hasActiveIncomingCallNotification = false
     private var onAnswerCall: (() -> Void)?
     private var onRejectCall: (() -> Void)?
     private var onOpenCallWindow: (() -> Void)?
@@ -141,9 +147,19 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         ))
+        incomingCallNotificationLock.lock()
+        hasActiveIncomingCallNotification = true
+        incomingCallNotificationLock.unlock()
     }
 
     func clearIncomingCall() {
+        incomingCallNotificationLock.lock()
+        let hadActiveNotification = hasActiveIncomingCallNotification
+        hasActiveIncomingCallNotification = false
+        incomingCallNotificationLock.unlock()
+        // Nothing was ever posted (or it was already cleared): skip the
+        // notification-center round-trips that every idle poll would pay for.
+        guard hadActiveNotification else { return }
         center.removeDeliveredNotifications(withIdentifiers: ["call-incoming"])
         center.removePendingNotificationRequests(withIdentifiers: ["call-incoming"])
     }
@@ -172,6 +188,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func clearSensitiveNotifications() {
+        incomingCallNotificationLock.lock()
+        hasActiveIncomingCallNotification = false
+        incomingCallNotificationLock.unlock()
         center.removeAllDeliveredNotifications()
         center.removeAllPendingNotificationRequests()
     }

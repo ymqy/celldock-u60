@@ -23,6 +23,11 @@ final class AppState: ObservableObject {
     lazy var voWiFiController = VoWiFiController(appState: self)
     lazy var moduleThroughputMonitor = ModuleThroughputMonitor(appState: self)
     @Published private(set) var modem = ModemSnapshot()
+    /// Whether the menu-bar panel is currently presented. Read by
+    /// `MenuBarPanelController` and polled by `U60ModemSession` through
+    /// `isUIActiveProvider` to decide when to slow down polling. Deliberately
+    /// a plain stored property: it must not fan out Combine change events.
+    var isMenuBarPanelPresented: Bool = false
     // MARK: - U60 wireless (ZTE U60 Pro / zte-agent) communication module
     let u60ConfigStore = U60ConfigStore.shared
     private(set) lazy var u60Session = U60ModemSession(configStore: u60ConfigStore)
@@ -689,6 +694,7 @@ final class AppState: ObservableObject {
         modemInventoryService.onDevices = { [weak self] devices in
             guard let self, !AppTerminationCoordinator.shared.isTerminationPending else { return }
             self.discoveredModemDevices = devices
+            self.modemService.setHasDiscoveredUSBModem(!devices.isEmpty)
             self.moduleIdentityCache.retain(devices: devices.map {
                 ModuleIdentityCache.Device(locationID: $0.locationID, registryID: $0.registryID)
             })
@@ -850,6 +856,14 @@ final class AppState: ObservableObject {
         // MARK: U60 wireless communication module
         u60Session.onSnapshot = { [weak self] snapshot in
             guard let self else { return }
+            if self.u60ModemSnapshot == snapshot {
+                // Unchanged poll: skip the @Published fan-out, but never drop a
+                // pending first selection of the U60 line.
+                if self.currentCommunicationModuleID == nil && snapshot.isConnected {
+                    self.reconcileU60CommunicationSelection()
+                }
+                return
+            }
             self.u60ModemSnapshot = snapshot
             if snapshot.isConnected,
                self.usbModemSnapshot.state == .disconnected,
@@ -872,33 +886,55 @@ final class AppState: ObservableObject {
             self?.handleCallSnapshot(snapshot, moduleID: .u60Wireless)
         }
         u60Session.onRadioNetSelect = { [weak self] netSelect in
-            self?.u60RadioNetSelect = netSelect
+            if self?.u60RadioNetSelect != netSelect {
+                self?.u60RadioNetSelect = netSelect
+            }
         }
         u60Session.onLastError = { _ in }
         u60Session.currentModeProvider = { [weak self] in
             guard let self else { return .standby }
             return self.networkMode(for: .u60Wireless)
         }
+        u60Session.isUIActiveProvider = { [weak self] in
+            guard let self else { return false }
+            return self.isMenuBarPanelPresented ||
+                MainWindowController.shared.isVisible ||
+                CommunicationWindowController.shared.hasVisibleWindows ||
+                StandaloneFlowWindowController.shared.hasVisibleWindows ||
+                InitialSetupWindowController.shared.isVisible
+        }
         u60Session.onRouterThroughput = { [weak self] throughput in
-            self?.u60RouterThroughput = throughput
+            if self?.u60RouterThroughput != throughput {
+                self?.u60RouterThroughput = throughput
+            }
         }
         u60Session.onRouterWANUp = { [weak self] isUp in
-            self?.u60RouterWANUp = isUp
+            if self?.u60RouterWANUp != isUp {
+                self?.u60RouterWANUp = isUp
+            }
         }
         u60Session.onNetworkStatus = { [weak self] status in
             guard let self else { return }
-            self.networkStatusesByModuleID[.u60Wireless] = status
+            if self.networkStatusesByModuleID[.u60Wireless] != status {
+                self.networkStatusesByModuleID[.u60Wireless] = status
+            }
             if self.usbModemSnapshot.state == .disconnected {
                 // No USB data module: the U60 route owns the global cellular
                 // presentation (`network`) and the primary-data selection.
-                self.network = status
-                self.primaryDataModuleID = status.isEnabled ? .u60Wireless : nil
+                if self.network != status {
+                    self.network = status
+                }
+                let nextPrimaryID = status.isEnabled ? CellularModuleID.u60Wireless : nil
+                if self.primaryDataModuleID != nextPrimaryID {
+                    self.primaryDataModuleID = nextPrimaryID
+                }
             }
         }
         u60ConfigCancellable = u60ConfigStore.$config.sink { [weak self] config in
             guard let self else { return }
             Task { @MainActor in
                 if config.isEnabled {
+                    self.u60Session.reconfigure()
                     self.u60Session.start()
                 } else {
                     self.u60Session.stop()
@@ -1322,12 +1358,11 @@ final class AppState: ObservableObject {
     /// Recompute the primary displayed modem: USB when present, else U60 when
     /// wireless U60 is enabled, else disconnected USB.
     func updatePrimaryDisplayedModem() {
-        if usbModemSnapshot.state != .disconnected {
-            modem = usbModemSnapshot
-        } else if u60ConfigStore.config.isEnabled {
-            modem = u60ModemSnapshot
-        } else {
-            modem = usbModemSnapshot
+        let nextModem: ModemSnapshot = (usbModemSnapshot.state != .disconnected)
+            ? usbModemSnapshot
+            : (u60ConfigStore.config.isEnabled ? u60ModemSnapshot : usbModemSnapshot)
+        if modem != nextModem {
+            modem = nextModem
         }
     }
 
@@ -1476,7 +1511,24 @@ final class AppState: ObservableObject {
         var taggedSnapshot = snapshot
         taggedSnapshot.moduleID = moduleID
         let previousModuleCall = moduleCallSnapshots[moduleID] ?? CallSnapshot(moduleID: moduleID)
-        moduleCallSnapshots[moduleID] = taggedSnapshot
+        let previousCall = call
+
+        // Fast path: an unchanged idle poll must not re-publish `call`, notify
+        // window controllers, reschedule link recovery, or touch tones and the
+        // incoming-call notification.
+        if previousModuleCall == taggedSnapshot,
+           !taggedSnapshot.hasCall,
+           !previousCall.hasCall,
+           activeCallModuleID == nil {
+            if currentCommunicationModuleID == moduleID, call != taggedSnapshot {
+                call = taggedSnapshot
+            }
+            return
+        }
+
+        if previousModuleCall != taggedSnapshot {
+            moduleCallSnapshots[moduleID] = taggedSnapshot
+        }
         let completedCall = callHistory.consume(
             previous: previousModuleCall,
             current: taggedSnapshot,
@@ -1511,10 +1563,11 @@ final class AppState: ObservableObject {
             }
         }
 
-        let previousCall = call
         let shouldNotify = taggedSnapshot.phase == .incoming &&
             (previousCall.phase != .incoming || previousCall.number != taggedSnapshot.number)
-        call = taggedSnapshot
+        if previousCall != taggedSnapshot {
+            call = taggedSnapshot
+        }
         CommunicationWindowController.shared.callDidChange(
             previousHadCall: previousCall.hasCall
         )
@@ -1554,8 +1607,12 @@ final class AppState: ObservableObject {
             return
         }
 
-        alertSounds.stopIncomingRingtone()
-        NotificationService.shared.clearIncomingCall()
+        // Only tear down ringtone/notification state when this module actually
+        // left the incoming phase; unchanged idle polls must stay silent.
+        if previousCall.phase == .incoming || previousModuleCall.phase == .incoming {
+            alertSounds.stopIncomingRingtone()
+            NotificationService.shared.clearIncomingCall()
+        }
         if let completedCall, completedCall.isMissed {
             NotificationService.shared.postMissedCall(
                 completedCall,

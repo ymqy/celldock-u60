@@ -103,6 +103,10 @@ final class ModemService {
     private let voiceAudio = VoiceAudioService()
     private var timer: DispatchSourceTimer?
     private var eventTimer: DispatchSourceTimer?
+    /// Whether the USB inventory currently reports at least one cellular modem.
+    /// Defaults to `true` so standalone callers keep the always-poll behaviour;
+    /// `setHasDiscoveredUSBModem(_:)` drives it from `AppState`. Queue-isolated.
+    private var hasDiscoveredUSBModem = true
     private var modem: OpaquePointer?
     private var interruptibleModem: OpaquePointer?
     private var snapshot = ModemSnapshot()
@@ -211,15 +215,56 @@ final class ModemService {
             self.timer = timer
             timer.resume()
 
-            let eventTimer = DispatchSource.makeTimerSource(queue: self.queue)
-            eventTimer.schedule(
-                deadline: .now() + .milliseconds(40),
-                repeating: .milliseconds(40),
-                leeway: .milliseconds(5)
-            )
-            eventTimer.setEventHandler { [weak self] in self?.pumpUnsolicitedEvents() }
-            self.eventTimer = eventTimer
-            eventTimer.resume()
+            // The 40 ms unsolicited-event pump is deliberately *not* created
+            // here. `tick()` starts it as soon as the AT bridge is really open
+            // and stops it whenever the port closes, so a service with no modem
+            // attached pays one probe per second instead of 25 wakeups per
+            // second forever.
+        }
+    }
+
+    /// Starts the 40 ms unsolicited-event pump unless it is already running or
+    /// the bridge is not open. Must be called on `queue`.
+    private func startEventTimerIfNeeded() {
+        guard isRunning, eventTimer == nil, isOpen else { return }
+        let eventTimer = DispatchSource.makeTimerSource(queue: queue)
+        eventTimer.schedule(
+            deadline: .now() + .milliseconds(40),
+            repeating: .milliseconds(40),
+            leeway: .milliseconds(5)
+        )
+        eventTimer.setEventHandler { [weak self] in self?.pumpUnsolicitedEvents() }
+        self.eventTimer = eventTimer
+        eventTimer.resume()
+    }
+
+    /// Stops the unsolicited-event pump. Must be called on `queue`.
+    ///
+    /// SAFETY: this only ever cancels and releases the source. `suspend()` is
+    /// never called: an unbalanced suspend traps, and a suspended source keeps
+    /// its scheduled fire dates and can crash on the next cancel.
+    private func stopEventTimer() {
+        eventTimer?.cancel()
+        eventTimer = nil
+    }
+
+    /// Reports whether the USB inventory currently sees any cellular modem.
+    /// While nothing is discovered and nothing pins the port (call, media
+    /// cleanup, preferred location, expected restart), `tick()` stops trying to
+    /// open the AT bridge. Defaults to `true`, so callers that never report
+    /// inventory keep the previous always-polling behaviour.
+    ///
+    /// Safe to call from any thread; state changes are applied on `queue`.
+    func setHasDiscoveredUSBModem(_ present: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let becamePresent = !self.hasDiscoveredUSBModem && present
+            self.hasDiscoveredUSBModem = present
+            if becamePresent, self.isRunning, !self.isOpen {
+                // A modem just appeared: probe immediately instead of waiting
+                // for the next second-long tick.
+                self.tick()
+            }
         }
     }
 
@@ -269,8 +314,7 @@ final class ModemService {
             }
             self.timer?.cancel()
             self.timer = nil
-            self.eventTimer?.cancel()
-            self.eventTimer = nil
+            self.stopEventTimer()
             if let modem = self.modem {
                 celldock_modem_set_stream_callback(modem, nil, nil)
                 self.destroyModem(modem)
@@ -2667,6 +2711,7 @@ final class ModemService {
             let sameDevice = connectedModemMatchesExpectedIdentity()
             if !sameDevice {
                 celldock_modem_close(modem)
+                stopEventTimer()
             }
             guard sameDevice else { return .differentDevice }
             consumeBufferedURCsBeforeCommands()
@@ -2892,6 +2937,7 @@ final class ModemService {
         )
         if closeModem, let modem {
             celldock_modem_close(modem)
+            stopEventTimer()
         }
         snapshot.state = .connecting
         snapshot.lifecyclePhase = .restarting
@@ -2941,6 +2987,19 @@ final class ModemService {
         tickNumber += 1
 
         if !isOpen {
+            // Nothing to pump while the bridge is closed; `startEventTimerIfNeeded()`
+            // brings the pump back the moment the port is open again.
+            stopEventTimer()
+            if !hasDiscoveredUSBModem,
+               preferredLocationID == nil,
+               !callSnapshot.hasCall,
+               !hasPendingMediaCleanup,
+               expectedRestartStartedAt == nil {
+                // No modem was discovered and nothing pins the port: stay
+                // asleep instead of paying an IOKit open attempt every second.
+                // `setHasDiscoveredUSBModem(true)` wakes the service up.
+                return
+            }
             if let expectedRestartStartedAt,
                !expectedRestartObservedDisconnect,
                Date().timeIntervalSince(expectedRestartStartedAt) < 2 {
@@ -2967,6 +3026,7 @@ final class ModemService {
                    !expectedRestartObservedDisconnect,
                    Date().timeIntervalSince(expectedRestartStartedAt) < expectedRestartShutdownGrace {
                     celldock_modem_close(modem)
+                    stopEventTimer()
                     publishExpectedRestartWaitingState()
                     return
                 }
@@ -3034,8 +3094,14 @@ final class ModemService {
             }
         }
 
+        // Reaching this point means the bridge is open (every closed path above
+        // returned), so the unsolicited-event pump must be running again.
+        startEventTimerIfNeeded()
+
         consumeURCBytes(readPendingEvents())
         if !isOpen {
+            // The port dropped while events were being consumed.
+            stopEventTimer()
             resetSMSConnectionState()
             if callSnapshot.hasCall || pcmSessionEnabled {
                 callSnapshot.phase = .recovering
@@ -3160,7 +3226,10 @@ final class ModemService {
             ) {
                 // The module is restarting. Keep waiting for it instead of
                 // entering call recovery on an instance that is going away.
-                if let modem { celldock_modem_close(modem) }
+                if let modem {
+                    celldock_modem_close(modem)
+                    stopEventTimer()
+                }
                 publishExpectedRestartWaitingState()
                 return true
             }
@@ -3250,6 +3319,7 @@ final class ModemService {
             }
             publishSnapshot(snapshot)
             celldock_modem_close(modem)
+            stopEventTimer()
             resetSMSConnectionState()
             return
         }
@@ -3768,7 +3838,12 @@ final class ModemService {
     }
 
     private func pumpUnsolicitedEvents() {
-        guard isOpen else { return }
+        guard isOpen else {
+            // The port closed under us; the 1 s tick owns reopening and will
+            // restart the pump once the bridge is open again.
+            stopEventTimer()
+            return
+        }
         consumeURCBytes(readPendingEvents(timeout: 5))
     }
 
