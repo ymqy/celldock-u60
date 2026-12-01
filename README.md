@@ -38,50 +38,46 @@ existing call and audio pipeline. It is disabled by default and requires a token
 | :---: |
 | <a href="screenshot/7. forwarding.png"><img src="screenshot/7. forwarding.png" width="320" alt="SMS Forwarding"></a> |
 
-CellDock is a native macOS menu bar app that works with the QDC507 cellular module.
-Plug in the module and you can use the cellular network directly on your Mac — send and
-receive SMS, manage contacts, make calls, save call recordings, or share a module's
-cellular connection as a SOCKS5 proxy — no browser-based service or extra communication
-software required.
+CellDock is a native macOS menu bar app supporting both **USB QDC507 cellular modules** and **wireless ZTE U60 Pro (MU5250) routers** (reached over Wi-Fi, USB NIC, or wired Ethernet via OpenUI's `zte-agent`). Once connected, you can use cellular data directly on your Mac — send and receive SMS, manage contacts, make calls, save call recordings, use VoWiFi, or share a module's cellular connection as a SOCKS5 proxy — no browser-based service or extra communication software required.
 
 ## Features
 
-### Multi-Module & Cellular Network
+### Multi-Module, Wireless ZTE U60 Pro & Cellular Network
 
-- Discovers and monitors multiple supported USB cellular modules at the same time.
+- Discovers and monitors multiple supported USB cellular modules at the same time alongside the wireless **ZTE U60 Pro (`.u60Wireless`)**, enabled by default.
+- **Wireless U60 Pro dual-stack discovery**: automatically probes `http://[fd00:60::1]:9090` (IPv6 ULA) and `http://192.168.0.1:9090` (IPv4) with optional custom URL and `CELLDOCK_U60_URL` env override, stores router credentials in the macOS Keychain, and suppresses USB QDC507 first-launch onboarding when running purely wireless.
+- **Instant Wi-Fi / network-switch disconnect & recovery**: observes `NWPathMonitor` and `SCDynamicStore` interface/route changes in real time; when you switch away from U60 Pro's Wi-Fi or turn Wi-Fi off, fast verification probes transition the session promptly to disconnected and reconnect cleanly upon return.
+- **Relay priority & cellular-only throughput**: coordinates cellular mode changes with router `POST /api/voice/wan` (`prefer_cellular`) and macOS service order; recognizes router-side **`U60 Wired Relay` / `U60 Wi-Fi Relay`** priority; plots router cellular-only WAN speeds; and classifies Wi-Fi, USB, or wired Ethernet transport dynamically.
 - Choose a separate module for calls and for data; only one module serves as the system's
   cellular-first egress at a time.
 - Set each module to **Cellular First**, **Keep Connected**, or **Off**. Modules kept
   connected remain usable by bound SOCKS5 proxies but are not used as macOS's default
   network egress.
-- Enabling automatically gives cellular priority over Wi-Fi.
-- Disabling restores the previous network order without affecting SMS or incoming calls.
+- Enabling automatically gives cellular priority over Wi-Fi; disabling restores the previous network order without affecting SMS or incoming calls.
 - Each module remembers its cellular switch state; reconnecting a module restores its
   previous choice.
 - Bounded automatic recovery when the ECM link, DHCP, or module restart misbehaves.
-- Live display of carrier, network mode, signal strength, IP address, and connection stage.
+- Live display of carrier, IMS/VoLTE registration, network mode, signal strength, IP address, connection stage, plus remote U60 Pro network mode switching and read-only AT console.
 - Optional real-time download/upload speeds in the menu bar (fixed width, two lines),
   off by default.
 
-### SOCKS5 Proxy
+### SOCKS5 Proxy & VoWiFi
 
-- Create a separate SOCKS5 proxy per module so apps or LAN devices can select a specific
-  cellular egress.
-- Listen on localhost only or on the LAN; ports are auto-assigned from `1080` and can be
-  changed.
-- Supports no-auth and username/password authentication; LAN listeners require authentication.
+- The network tools window provides **`Proxy / VoWiFi`** segmented tabs:
+  - **SOCKS5 Proxy**: create a separate SOCKS5 proxy per module so apps or LAN devices can select a specific cellular egress, listen on localhost or LAN (auto-assigned from `1080`), with optional or required (LAN) Keychain-backed authentication.
+  - **VoWiFi**: integrates [`vowifi-go`](ThirdParty/vowifi-go/README.md) and the privileged helper for Wi-Fi Calling control over selected egress interfaces or upstream proxies.
 - Each proxy starts and stops independently and reports connection count and status such as
   module offline, cellular off, link down, or port in use.
 - Proxies bind to a stable module identity and re-resolve the network interface after the
-  module is reinserted. Auth passwords are stored in the macOS Keychain.
+  module is reinserted.
 
 > A LAN proxy exposes the cellular egress to other devices on the same network. Use a
 > strong password and make sure your firewall and network are trustworthy.
 
 ### SMS
 
-- Receive SMS in the background with macOS notifications.
-- View full threads by conversation; copy text, reply, or compose new messages.
+- Receive SMS in the background with macOS notifications; for ZTE U60 Pro, parses ZTE comma timezone timestamps, decodes multi-line UCS-2 Hex carrier replies, and deduplicates locally sent router echoes.
+- View full threads by conversation; copy text, reply, or compose new messages. Unread bubbles on an actively viewed conversation clear automatically on arrival/activation and sync to the router using numeric `u64` IDs (`/api/sms/read`, `/api/sms/delete`).
 - Send Chinese text and long (concatenated) messages.
 - Auto-detects verification codes; click to copy and mark as read.
 - Messages are tagged with their source module; choose which available module sends each
@@ -95,10 +91,10 @@ software required.
 
 ### Calls & Recording
 
-- Dial, answer, reject, mute, and hang up.
+- Dial, answer, reject, mute, and hang up; ZTE U60 Pro bridges 8 kHz PCMU audio bidirectionally over UDP `:9091` (`U60A` framing) to your Mac's microphone and speakers.
+- For U60 Pro: instant optimistic dialing state, in-call audio bridge recovery, post-hangup bounce suppression, serialized rapid hangup-to-redial waiting for `AT+CHUP`, and fast carrier-reject disarming.
 - Incoming calls show a notification and floating window with Answer and Decline buttons.
 - In-call keypad for navigating automated phone menus.
-- Use your Mac's microphone and speakers for calls.
 - Keeps recent and missed calls, noting which module was used.
 - Manual and user-confirmed automatic recording captures both parties and saves as M4A.
 - The recording library offers waveforms, playback, seeking, speed control, volume, rename,
@@ -119,9 +115,8 @@ software required.
 
 ### Menu Bar, Sound & Interface
 
-- Hot-plug modules without restarting the app.
-- The menu bar icon shows calls, missed calls, unread SMS, the current data module, or
-  callable-module status.
+- Hot-plug USB modules and automatic U60 Pro wireless session connect/disconnect without restarting the app.
+- The menu bar icon renders via a fixed-frame canvas showing calls, missed calls, unread SMS, active data module, or callable status; click once to open the panel and click the icon again to hide it, and closed windows/panels unload their hosting views to keep idle CPU and WindowServer overhead low.
 - The menu bar panel lists unread SMS and missed calls per module and automatically hides
   empty sections.
 - Customizable SMS sound and ringtone; defaults are `bleeps.wav` and `ring.mp3`.

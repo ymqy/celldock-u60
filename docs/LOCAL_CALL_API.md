@@ -131,8 +131,11 @@ and `audioActive: true`. HTTP 409 with `{"error":"..."}` reports the original
 call-operation failure, including busy state, absent SIM/module, or microphone
 permission denial. Error messages from the call layer follow the app language.
 
-The API calls the same `AppState` and `ModemService` methods as the UI. Microphone
-permission, the single-call guard, eSIM-operation guards, voice-runtime setup,
+The API calls the same `AppState` and `CellularModemSessionProtocol` (`ModemService`
+for USB modules or `U60ModemSession` for wireless ZTE U60 Pro) methods as the UI. When
+U60 Pro is selected (`moduleID: "u60-wireless"`), dial/answer/hangup and audio work
+identically over `zte-agent` + the `U60A` UDP audio bridge using your Mac microphone and
+speakers. Microphone permission, the single-call guard, eSIM-operation guards, voice-runtime setup,
 audio routing, and media cleanup all remain in that path. Grant microphone access
 in Settings before unattended use; an initial permission prompt can hold an action
 open. Audio continues through CellDock's Mac microphone and speakers. This is a

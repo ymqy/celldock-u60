@@ -1,5 +1,7 @@
 # QDC507 loadable APRv3 + minimal AFE audio stack
 
+> **Scope**: This engineering report applies strictly to USB **QDC507** modules (Qualcomm `MDM9607`, kernel `3.18.44`). When using a wireless **ZTE U60 Pro (`MU5250` / Snapdragon X75)** via `U60ModemSession`, voice transport runs in userspace via `zte-agent` HTTP APIs and the `U60A` 8 kHz PCMU UDP audio bridge (`:9091`), requiring no kernel modules in CellDock.
+
 ## Result and safety scope
 
 Two ARMv7 kernel modules were built successfully without modifying the boot
