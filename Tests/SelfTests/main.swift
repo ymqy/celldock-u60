@@ -361,6 +361,31 @@ do {
         !CallTonePolicy.wantsOutgoingRingback(for: outgoingCall),
         "connected call kept ringback active"
     )
+    var u60OutgoingCall = CallSnapshot(
+        moduleID: .u60Wireless,
+        phase: .dialing,
+        direction: .outgoing,
+        number: "10086"
+    )
+    try expect(
+        CallTonePolicy.wantsOutgoingRingback(for: u60OutgoingCall),
+        "U60 outgoing dialing did not request ringback"
+    )
+    u60OutgoingCall.phase = .alerting
+    try expect(
+        CallTonePolicy.wantsOutgoingRingback(for: u60OutgoingCall),
+        "U60 outgoing alerting without remote audio did not keep local ringback active"
+    )
+    u60OutgoingCall.hasRemoteAudio = true
+    try expect(
+        !CallTonePolicy.wantsOutgoingRingback(for: u60OutgoingCall),
+        "U60 outgoing alerting kept local ringback active after carrier Early Media arrived"
+    )
+    u60OutgoingCall.phase = .active
+    try expect(
+        !CallTonePolicy.wantsOutgoingRingback(for: u60OutgoingCall),
+        "U60 connected call kept ringback active"
+    )
     try expect(
         CallTonePolicy.wantsHangupTone(for: answeredIncomingCall) &&
             !CallTonePolicy.wantsHangupTone(for: unacknowledgedMissedCall),

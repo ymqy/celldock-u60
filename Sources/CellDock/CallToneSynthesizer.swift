@@ -27,6 +27,11 @@ enum CallToneCadence {
 enum CallTonePolicy {
     static func wantsOutgoingRingback(for call: CallSnapshot) -> Bool {
         guard call.direction == .outgoing else { return false }
+        if call.moduleID == .u60Wireless {
+            // Keep playing local ringback during `.alerting` until carrier
+            // Early Media / ringback audio actually arrives over ODU.
+            return call.phase == .dialing || (call.phase == .alerting && !call.hasRemoteAudio)
+        }
         return call.phase == .dialing || call.phase == .alerting
     }
 
