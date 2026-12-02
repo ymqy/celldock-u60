@@ -310,6 +310,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
     private var currentCallStartedAt: Date?
     private var audioDescriptor: U60AudioDescriptor?
     private var currentAudioBaseURL: URL?
+    private var hasReceivedRemoteAudio = false
     private var isMuted = false
     private var lastCallSeq: UInt64?
 
@@ -350,6 +351,11 @@ final class U60ModemSession: CellularModemSessionProtocol {
 
     init(configStore: U60ConfigStore) {
         self.configStore = configStore
+        audioTransport.onRemoteAudioDetected = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleRemoteAudioDetected()
+            }
+        }
     }
 
     // MARK: lifecycle
@@ -732,6 +738,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
         currentCallStartedAt = nil
         audioDescriptor = nil
         currentAudioBaseURL = nil
+        hasReceivedRemoteAudio = false
         audioTransport.stop { }
         publishSnapshot(ModemSnapshot())
         publishCall(idle: true)
@@ -944,6 +951,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
             currentCallNumber = nil
             currentCallDirection = nil
             currentCallStartedAt = nil
+            hasReceivedRemoteAudio = false
         }
 
         if currentCallPhase != previousPhase { lastCallActivityAt = Date() }
@@ -968,9 +976,19 @@ final class U60ModemSession: CellularModemSessionProtocol {
         snapshot.number = currentCallNumber
         snapshot.voiceOverUSBSupported = true
         snapshot.audioActive = audioActive
+        snapshot.hasRemoteAudio = hasReceivedRemoteAudio
         snapshot.muted = isMuted
         snapshot.startedAt = currentCallStartedAt
         return snapshot
+    }
+
+    private func handleRemoteAudioDetected() {
+        guard currentCallPhase == .dialing || currentCallPhase == .alerting || currentCallPhase == .active else {
+            return
+        }
+        guard !hasReceivedRemoteAudio else { return }
+        hasReceivedRemoteAudio = true
+        publishCallSnapshot(makeCallSnapshot(audioActive: audioTransport.isRunning, moduleID: .u60Wireless))
     }
 
     // MARK: audio
@@ -1052,6 +1070,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
         audioTransport.stop { }
         audioDescriptor = nil
         currentAudioBaseURL = nil
+        hasReceivedRemoteAudio = false
         publishCallSnapshot(makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
         if sendRemoteStop {
             let generation = callActionGeneration
@@ -1246,6 +1265,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.currentCallDirection = .outgoing
             self.currentCallNumber = number
             self.currentCallStartedAt = nil
+            self.hasReceivedRemoteAudio = false
             self.publishCallSnapshot(self.makeCallSnapshot(audioActive: false, moduleID: .u60Wireless))
             self.wakePollLoop()
             // A still-in-flight hang-up must finish first: never let
@@ -1375,6 +1395,7 @@ final class U60ModemSession: CellularModemSessionProtocol {
             self.currentCallNumber = nil
             self.currentCallDirection = nil
             self.currentCallStartedAt = nil
+            self.hasReceivedRemoteAudio = false
             self.stopAudio(sendRemoteStop: false)
             self.wakePollLoop()
             self.hangupSequence &+= 1

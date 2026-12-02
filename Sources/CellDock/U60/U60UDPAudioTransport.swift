@@ -182,7 +182,10 @@ final class U60UDPAudioTransport: @unchecked Sendable {
     private var socketFD: Int32 = -1
     private var runningFlag = false
     private var mutedFlag = false
+    private var reportedRemoteAudio = false
     private var activeEndpoint: (host: String, port: UInt16, key: [UInt8])?
+
+    var onRemoteAudioDetected: (@Sendable () -> Void)?
 
     private var receiveThread: Thread?
     private var sendThread: Thread?
@@ -252,6 +255,7 @@ final class U60UDPAudioTransport: @unchecked Sendable {
                 try self.startAudioEngine(captureEnabled: granted)
                 self.stateLock.withLock {
                     self.runningFlag = true
+                    self.reportedRemoteAudio = false
                     self.activeEndpoint = (host, port, key)
                 }
                 self.startReceiveThread(key: key)
@@ -397,6 +401,16 @@ final class U60UDPAudioTransport: @unchecked Sendable {
             guard let packet = U60AudioPacket.decode(data, expectedKey: key) else { continue }
             if packet.type != .audio { continue }
             let pcm = U60MuLawCodec.decodeToPCM16LittleEndian(packet.payload)
+            if Self.pcmHasAudibleSignal(pcm) {
+                let shouldNotify = stateLock.withLock { () -> Bool in
+                    guard !reportedRemoteAudio else { return false }
+                    reportedRemoteAudio = true
+                    return true
+                }
+                if shouldNotify, let onRemoteAudioDetected {
+                    DispatchQueue.main.async { onRemoteAudioDetected() }
+                }
+            }
             CallAudioLevelMonitor.shared.appendDownlink(pcm)
             CallRecordingCapture.shared.appendDownlink(pcm)
             schedulePlayback(pcm)
@@ -579,9 +593,26 @@ final class U60UDPAudioTransport: @unchecked Sendable {
 
     // MARK: teardown
 
+    private static func pcmHasAudibleSignal(_ pcm: Data) -> Bool {
+        let sampleCount = pcm.count / 2
+        guard sampleCount > 0 else { return false }
+        return pcm.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var sum: Int = 0
+            for i in 0..<sampleCount {
+                let lo = UInt16(bytes[i * 2])
+                let hi = UInt16(bytes[i * 2 + 1]) << 8
+                let sample = Int(Int16(bitPattern: hi | lo))
+                sum += abs(sample)
+            }
+            return (sum / sampleCount) >= 100
+        }
+    }
+
     private func teardown() {
         stateLock.withLock {
             runningFlag = false
+            reportedRemoteAudio = false
             activeEndpoint = nil
         }
         receiveThread?.cancel()

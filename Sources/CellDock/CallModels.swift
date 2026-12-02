@@ -107,6 +107,7 @@ struct CallSnapshot: Equatable {
     var number: String?
     var voiceOverUSBSupported = false
     var audioActive = false
+    var hasRemoteAudio = false
     var muted = false
     var startedAt: Date?
     var lastEndReason: CallEndReason?
