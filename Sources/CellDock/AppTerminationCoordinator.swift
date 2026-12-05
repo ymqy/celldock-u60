@@ -16,6 +16,10 @@ final class AppTerminationAttempt {
     fileprivate func cancel() { isCancelled = true }
 }
 
+extension Notification.Name {
+    static let cellDockTerminationCancelled = Notification.Name("CellDock.TerminationCancelled")
+}
+
 @MainActor
 final class AppTerminationCoordinator {
     static let shared = AppTerminationCoordinator()
@@ -59,6 +63,7 @@ final class AppTerminationCoordinator {
                     // All started teardown has completed. Restore devices before
                     // admitting new API/UI call actions, even after a timeout reply.
                     self.onTerminationCancelled?()
+                    NotificationCenter.default.post(name: .cellDockTerminationCancelled, object: nil)
                     replyOnce(false)
                 } else {
                     self.onTerminationConfirmed?()
@@ -76,6 +81,7 @@ final class AppTerminationCoordinator {
             }
             // An in-flight teardown retains the gate until finish acknowledges
             // quiescence. The app can cancel quitting without reopening calls yet.
+            NotificationCenter.default.post(name: .cellDockTerminationCancelled, object: nil)
             replyOnce(false)
         }
         return .terminateLater

@@ -209,10 +209,22 @@ final class UpdaterManager: NSObject, ObservableObject {
         return L10n.tr("版本 %@（构建 %@）", version, build)
     }
 
+    private var terminationCancelledObserver: NSObjectProtocol?
+
     private override init() {
         let storedChannel = UserDefaults.standard.string(forKey: UpdateChannel.defaultsKey)
         channel = UpdateChannel(rawValue: storedChannel ?? "") ?? .stable
         super.init()
+        terminationCancelledObserver = NotificationCenter.default.addObserver(
+            forName: .cellDockTerminationCancelled,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.phase == .installing else { return }
+                self.phase = .error(L10n.tr("无法自动退出以完成更新，请先结束通话或手动退出后重试。"))
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -577,21 +589,27 @@ final class UpdaterManager: NSObject, ObservableObject {
             TARGET_APP="$2"
             EXTRACTED_APP="$3"
             STAGING="$4"
-            for _ in {1..150}; do
+            LOG_FILE="${TMPDIR:-/tmp}/celldock-updater.log"
+            exec >> "$LOG_FILE" 2>&1
+            echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] waiting for pid $OLD_PID to exit (target=$TARGET_APP)"
+            for _ in {1..600}; do
                 kill -0 "$OLD_PID" 2>/dev/null || break
                 sleep 0.1
             done
             if kill -0 "$OLD_PID" 2>/dev/null; then
+                echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] timed out waiting for pid $OLD_PID to exit"
                 /bin/rm -rf -- "$STAGING"
                 exit 1
             fi
             BACKUP="${TARGET_APP}.previous.$$"
             if ! /bin/mv -f "$TARGET_APP" "$BACKUP"; then
+                echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] failed to move $TARGET_APP to $BACKUP"
                 /usr/bin/open -n "$TARGET_APP"
                 /bin/rm -rf -- "$STAGING"
                 exit 1
             fi
             if ! /bin/mv -f "$EXTRACTED_APP" "$TARGET_APP"; then
+                echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] failed to move $EXTRACTED_APP to $TARGET_APP"
                 /bin/mv -f "$BACKUP" "$TARGET_APP"
                 /usr/bin/open -n "$TARGET_APP"
                 /bin/rm -rf -- "$STAGING"
@@ -600,6 +618,7 @@ final class UpdaterManager: NSObject, ObservableObject {
             /bin/rm -rf -- "$BACKUP"
             /usr/bin/open -n "$TARGET_APP"
             /bin/rm -rf -- "$STAGING"
+            echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] update swapped and relaunched"
             """
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             let swapProcess = Process()
