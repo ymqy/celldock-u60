@@ -559,6 +559,7 @@
 "正在下载…" = "Downloading…";
 "正在验证更新…" = "Verifying update…";
 "正在安装更新…" = "Installing update…";
+"无法自动退出以完成更新，请先结束通话或手动退出后重试。" = "Could not quit automatically to finish the update. End any active call or quit manually and try again.";
 "DMG 已下载到下载文件夹" = "DMG downloaded to the Downloads folder";
 "私有仓库认证" = "Private Repository Authentication";
 "GitHub 访问令牌" = "GitHub Access Token";

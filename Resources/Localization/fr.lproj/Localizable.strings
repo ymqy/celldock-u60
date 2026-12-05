@@ -541,6 +541,7 @@
 "正在下载…" = "Téléchargement…";
 "正在验证更新…" = "Vérification de la mise à jour…";
 "正在安装更新…" = "Installation de la mise à jour…";
+"无法自动退出以完成更新，请先结束通话或手动退出后重试。" = "Impossible de quitter automatiquement pour terminer la mise à jour. Terminez l'appel en cours ou quittez manuellement puis réessayez.";
 "DMG 已下载到下载文件夹" = "DMG téléchargé dans le dossier Téléchargements";
 "私有仓库认证" = "Authentification du dépôt privé";
 "GitHub 访问令牌" = "Jeton d'accès GitHub";
