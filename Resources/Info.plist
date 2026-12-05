@@ -41,10 +41,6 @@
 	<string>Copyright © 2026 CellDock contributors</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于通过蜂窝模块在 Mac 上进行语音通话。</string>
-	<key>SUEnableInstallerLauncherService</key>
-	<true/>
-	<key>SUFeedURL</key>
-	<string>https://github.com/ymqy/celldock-u60/releases</string>
 	<key>SUPublicEDKey</key>
 	<string>7Pb48WTnoGP0KZHsmg8gmryGyvBZdYX36ltMCC+bXtc=</string>
 	<key>CellDockGitHubRepository</key>

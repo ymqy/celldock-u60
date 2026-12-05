@@ -13,9 +13,7 @@ let package = Package(
         .executable(name: "CellDockDialProbe", targets: ["CellDockDialProbe"]),
         .executable(name: "CellDockSMSDeleteProbe", targets: ["CellDockSMSDeleteProbe"])
     ],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.4")
-    ],
+    dependencies: [],
     targets: [
         .target(
             name: "CModemBridge",
@@ -77,8 +75,7 @@ let package = Package(
                 "CModemBridge",
                 "CUACProbe",
                 "CEuiccCore",
-                "CellDockNetworkIPC",
-                .product(name: "Sparkle", package: "Sparkle")
+                "CellDockNetworkIPC"
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
@@ -89,11 +86,7 @@ let package = Package(
                 .linkedFramework("Vision"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("Security"),
-                .linkedFramework("UserNotifications"),
-                .unsafeFlags([
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", "@executable_path/../Frameworks"
-                ])
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

@@ -10,7 +10,6 @@ APP_BUNDLE="$DIST_DIR/CellDock.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources"
-APP_FRAMEWORKS="$APP_CONTENTS/Frameworks"
 APP_BINARY="$APP_MACOS/CellDock"
 HELPER_DIR="$APP_CONTENTS/Library/PrivilegedHelperTools"
 DAEMON_DIR="$APP_CONTENTS/Library/LaunchDaemons"
@@ -84,32 +83,11 @@ export HOME="$REAL_HOME"
 mkdir -p \
   "$APP_MACOS" \
   "$APP_RESOURCES" \
-  "$APP_FRAMEWORKS" \
   "$HELPER_DIR" \
   "$DAEMON_DIR"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_CONTENTS/Info.plist"
-SUPABASE_ENV_FILE="$ROOT_DIR/website/.env.local"
-SUPABASE_URL_VALUE="${CELLDOCK_SUPABASE_URL:-}"
-SUPABASE_KEY_VALUE="${CELLDOCK_SUPABASE_PUBLISHABLE_KEY:-}"
-if [[ -f "$SUPABASE_ENV_FILE" ]]; then
-  if [[ -z "$SUPABASE_URL_VALUE" ]]; then
-    SUPABASE_URL_VALUE="$(awk -F= '$1 == "VITE_SUPABASE_URL" { sub(/^[^=]*=/, ""); print; exit }' "$SUPABASE_ENV_FILE")"
-  fi
-  if [[ -z "$SUPABASE_KEY_VALUE" ]]; then
-    SUPABASE_KEY_VALUE="$(awk -F= '$1 == "VITE_SUPABASE_PUBLISHABLE_KEY" { sub(/^[^=]*=/, ""); print; exit }' "$SUPABASE_ENV_FILE")"
-  fi
-fi
-if [[ -n "$SUPABASE_URL_VALUE" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CellDockSupabaseURL $SUPABASE_URL_VALUE" \
-    "$APP_CONTENTS/Info.plist"
-fi
-if [[ -n "$SUPABASE_KEY_VALUE" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CellDockSupabasePublishableKey $SUPABASE_KEY_VALUE" \
-    "$APP_CONTENTS/Info.plist"
-fi
 cp "$BIN_DIR/CellDock" "$APP_BINARY"
 cp "$BIN_DIR/CellDockNetworkHelper" "$HELPER_DIR/CellDockNetworkHelper"
-ditto "$BIN_DIR/Sparkle.framework" "$APP_FRAMEWORKS/Sparkle.framework"
 # Build the Go VoWiFi runtime when the Go toolchain is installed; skip
 # gracefully on machines (like some local dev boxes) without `go`.
 VOWIFI_GO_ROOT="$ROOT_DIR/ThirdParty/vowifi-go"
@@ -162,19 +140,6 @@ fi
 }
 
 xattr -cr "$APP_BUNDLE"
-SPARKLE_FRAMEWORK="$APP_FRAMEWORKS/Sparkle.framework"
-SPARKLE_VERSION="$SPARKLE_FRAMEWORK/Versions/B"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  "$SPARKLE_VERSION/XPCServices/Installer.xpc"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  --preserve-metadata=entitlements \
-  "$SPARKLE_VERSION/XPCServices/Downloader.xpc"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  "$SPARKLE_VERSION/Autoupdate"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  "$SPARKLE_VERSION/Updater.app"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-  "$SPARKLE_FRAMEWORK"
 codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
   --identifier app.celldock.mac.network.helper \
   "$HELPER_DIR/CellDockNetworkHelper"

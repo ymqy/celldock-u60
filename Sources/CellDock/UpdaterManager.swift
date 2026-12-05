@@ -28,11 +28,7 @@ extension Notification.Name {
     )
 }
 
-/// Redirect-safe downloader for GitHub Release assets. Private-repository
-/// assets must be requested through the `api.github.com` asset URL with
-/// `Accept: application/octet-stream`; when GitHub redirects that request to
-/// the pre-signed CDN host the `Authorization` header has to be stripped or
-/// the CDN rejects the request with 400.
+/// Downloader for public GitHub Release assets via `URLSessionDownloadDelegate`.
 private final class GitHubAssetDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private let targetName: String
     private let onProgress: (Double) -> Void
@@ -66,6 +62,7 @@ private final class GitHubAssetDownloadDelegate: NSObject, URLSessionDownloadDel
             continuation.resume(throwing: error)
         }
         session?.finishTasksAndInvalidate()
+        session = nil
     }
 
     func urlSession(
@@ -77,23 +74,6 @@ private final class GitHubAssetDownloadDelegate: NSObject, URLSessionDownloadDel
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
         onProgress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        var mutableRequest = request
-        // Strip the bearer token when the redirect leaves GitHub's API host
-        // (e.g. objects.githubusercontent.com): the pre-signed CDN URL rejects
-        // requests carrying an Authorization header.
-        if request.url?.host?.lowercased() != "api.github.com" {
-            mutableRequest.setValue(nil, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(mutableRequest)
     }
 
     func urlSession(
@@ -131,13 +111,6 @@ private enum UpdaterToolError: Error {
 final class UpdaterManager: NSObject, ObservableObject {
     static let shared = UpdaterManager()
 
-    enum AuthSource: Equatable {
-        case none
-        case keychain
-        case environment
-        case ghCLI
-    }
-
     struct AvailableUpdate: Equatable {
         let release: CellDockGitHubRelease
         let manifest: CellDockReleaseManifest?
@@ -158,20 +131,15 @@ final class UpdaterManager: NSObject, ObservableObject {
     }
 
     private static let autoCheckDefaultsKey = "CellDockAutomaticallyChecksForUpdates.v1"
-    private static let ghCLIPaths = [
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        "/usr/bin/gh"
-    ]
 
     private var isOperationInProgress = false
     private var automaticCheckTimer: Timer?
+    private var activeSwapProcess: Process?
+    private var activeStagingDirectory: URL?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var canCheckForUpdates = true
     @Published private(set) var lastCheckedAt: Date?
-    @Published private(set) var authSource: AuthSource = .none
-    @Published private(set) var hasKeychainToken = false
     @Published var pendingOpenSoftwareUpdateSettings = false
     @Published var channel: UpdateChannel {
         didSet {
@@ -222,6 +190,14 @@ final class UpdaterManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.phase == .installing else { return }
+                self.activeSwapProcess?.terminate()
+                self.activeSwapProcess = nil
+                if let staging = self.activeStagingDirectory {
+                    try? FileManager.default.removeItem(at: staging)
+                    self.activeStagingDirectory = nil
+                }
+                self.isOperationInProgress = false
+                self.canCheckForUpdates = true
                 self.phase = .error(L10n.tr("无法自动退出以完成更新，请先结束通话或手动退出后重试。"))
             }
         }
@@ -230,7 +206,6 @@ final class UpdaterManager: NSObject, ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        refreshAuthSourceIndicator()
         // Automatic background checks only make sense from a real .app
         // bundle; keep `swift run` / test launches free of network traffic.
         guard Bundle.main.bundlePath.hasSuffix(".app") else { return }
@@ -259,72 +234,6 @@ final class UpdaterManager: NSObject, ObservableObject {
         Task { await checkForUpdates(userInitiated: true) }
     }
 
-    // MARK: - Keychain token management
-
-    func saveKeychainToken(_ token: String) {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        CellDockUpdateKeychain.saveToken(trimmed)
-        refreshAuthSourceIndicator()
-    }
-
-    func clearKeychainToken() {
-        CellDockUpdateKeychain.deleteToken()
-        refreshAuthSourceIndicator()
-    }
-
-    func refreshAuthSourceIndicator() {
-        hasKeychainToken = CellDockUpdateKeychain.loadToken() != nil
-        Task { [weak self] in
-            guard let self else { return }
-            let (_, source) = await self.resolveAuthToken()
-            self.authSource = source
-        }
-    }
-
-    // MARK: - Auth resolution
-
-    private func resolveAuthToken() async -> (token: String?, source: AuthSource) {
-        if let token = CellDockUpdateKeychain.loadToken(), !token.isEmpty {
-            return (token, .keychain)
-        }
-        if let token = ProcessInfo.processInfo.environment["CELLDOCK_GITHUB_TOKEN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            return (token, .environment)
-        }
-        if let token = await Self.ghCLIAuthToken() {
-            return (token, .ghCLI)
-        }
-        return (nil, .none)
-    }
-
-    private static func ghCLIAuthToken() async -> String? {
-        let fileManager = FileManager.default
-        for path in ghCLIPaths where fileManager.isExecutableFile(atPath: path) {
-            let token = await Task.detached(priority: .utility) { () -> String? in
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: path)
-                process.arguments = ["auth", "token"]
-                let output = Pipe()
-                process.standardOutput = output
-                process.standardError = Pipe()
-                do {
-                    try process.run()
-                } catch {
-                    return nil
-                }
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                guard process.terminationStatus == 0 else { return nil }
-                let token = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return token.isEmpty ? nil : token
-            }.value
-            if let token { return token }
-        }
-        return nil
-    }
-
     // MARK: - Update check
 
     private func checkForUpdates(userInitiated: Bool) async {
@@ -336,10 +245,6 @@ final class UpdaterManager: NSObject, ObservableObject {
             canCheckForUpdates = true
         }
         phase = .checking
-        refreshAuthSourceIndicator()
-
-        let (token, source) = await resolveAuthToken()
-        authSource = source
 
         let repository = repositorySlug
         let endpoint: String
@@ -358,25 +263,11 @@ final class UpdaterManager: NSObject, ObservableObject {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("CellDock-Updater/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw URLError(.badServerResponse)
-            }
-            if [401, 403, 404].contains(http.statusCode), token == nil {
-                // A private repository is indistinguishable from a missing
-                // one for anonymous callers; ask for a token or gh CLI.
-                if userInitiated {
-                    phase = .error(L10n.tr("私有仓库需要配置 GitHub 访问令牌或在本机登录 gh CLI。"))
-                    lastCheckedAt = Date()
-                } else {
-                    phase = .idle
-                }
-                return
             }
             guard (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
@@ -400,7 +291,7 @@ final class UpdaterManager: NSObject, ObservableObject {
 
             var manifest: CellDockReleaseManifest?
             if let manifestAsset = release.assets.first(where: { $0.name == "release-manifest.json" }),
-               let manifestURL = try? await downloadAsset(manifestAsset, token: token) {
+               let manifestURL = try? await downloadAsset(manifestAsset) {
                 defer { try? FileManager.default.removeItem(at: manifestURL) }
                 if let manifestData = try? Data(contentsOf: manifestURL) {
                     manifest = try? JSONDecoder().decode(CellDockReleaseManifest.self, from: manifestData)
@@ -444,32 +335,18 @@ final class UpdaterManager: NSObject, ObservableObject {
 
     // MARK: - Asset downloads
 
-    private func makeAssetRequest(_ asset: CellDockGitHubAsset, token: String?) -> URLRequest? {
-        // Private-repository assets need the API URL with an octet-stream
-        // Accept header; public assets can use the browser download URL.
-        let endpoint: String
-        var request: URLRequest
-        if let token {
-            guard let url = URL(string: asset.url) else { return nil }
-            endpoint = asset.url
-            request = URLRequest(url: url)
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        } else {
-            endpoint = asset.browserDownloadUrl
-            guard let url = URL(string: endpoint) else { return nil }
-            request = URLRequest(url: url)
-        }
+    private func makeAssetRequest(_ asset: CellDockGitHubAsset) -> URLRequest? {
+        guard let url = URL(string: asset.browserDownloadUrl) else { return nil }
+        var request = URLRequest(url: url)
         request.setValue("CellDock-Updater/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         return request
     }
 
     private func downloadAsset(
         _ asset: CellDockGitHubAsset,
-        token: String?,
         progress: ((Double) -> Void)? = nil
     ) async throws -> URL {
-        guard let request = makeAssetRequest(asset, token: token) else {
+        guard let request = makeAssetRequest(asset) else {
             throw URLError(.unsupportedURL)
         }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
@@ -507,19 +384,21 @@ final class UpdaterManager: NSObject, ObservableObject {
 
         isOperationInProgress = true
         canCheckForUpdates = false
+        var didScheduleTermination = false
         defer {
-            isOperationInProgress = false
-            canCheckForUpdates = true
+            if !didScheduleTermination {
+                isOperationInProgress = false
+                canCheckForUpdates = true
+            }
         }
 
-        let (token, _) = await resolveAuthToken()
         let stagingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CellDock-Update-\(UUID().uuidString)")
 
         do {
             try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
             phase = .downloading(progress: 0, target: zipAsset.name)
-            let downloadedZIP = try await downloadAsset(zipAsset, token: token) { value in
+            let downloadedZIP = try await downloadAsset(zipAsset) { value in
                 Task { @MainActor in
                     if case .downloading = self.phase {
                         self.phase = .downloading(progress: value, target: zipAsset.name)
@@ -552,7 +431,7 @@ final class UpdaterManager: NSObject, ObservableObject {
             } else if update.manifest != nil {
                 throw CellDockUpdateVerificationError.invalidPublicKey
             } else if let sumsAsset = update.release.assets.first(where: { $0.name == "SHA256SUMS.txt" }) {
-                let sumsURL = try await downloadAsset(sumsAsset, token: token)
+                let sumsURL = try await downloadAsset(sumsAsset)
                 defer { try? FileManager.default.removeItem(at: sumsURL) }
                 let sumsText = String(data: try Data(contentsOf: sumsURL), encoding: .utf8) ?? ""
                 guard let expected = CellDockReleaseComparison.parseSHA256(forAsset: safeZipName, in: sumsText) else {
@@ -630,10 +509,19 @@ final class UpdaterManager: NSObject, ObservableObject {
                 extractedApp.path,
                 stagingDirectory.path
             ]
+            swapProcess.standardInput = FileHandle.nullDevice
             swapProcess.standardOutput = FileHandle.nullDevice
             swapProcess.standardError = FileHandle.nullDevice
             try swapProcess.run()
-            NSApp.terminate(nil)
+            activeSwapProcess = swapProcess
+            activeStagingDirectory = stagingDirectory
+            didScheduleTermination = true
+            let terminationTimer = Timer(timeInterval: 0, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    NSApp.terminate(nil)
+                }
+            }
+            RunLoop.main.add(terminationTimer, forMode: .common)
         } catch let error as CellDockUpdateVerificationError {
             _ = error
             try? FileManager.default.removeItem(at: stagingDirectory)
@@ -655,7 +543,6 @@ final class UpdaterManager: NSObject, ObservableObject {
             canCheckForUpdates = true
         }
 
-        let (token, _) = await resolveAuthToken()
         let dmgName = update.manifest?.dmgAsset ?? "CellDock-macOS-universal.dmg"
         guard let dmgAsset = update.release.assets.first(where: { $0.name == dmgName })
             ?? update.release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) else {
@@ -689,7 +576,7 @@ final class UpdaterManager: NSObject, ObservableObject {
 
         do {
             phase = .downloading(progress: 0, target: dmgAsset.name)
-            let downloaded = try await downloadAsset(dmgAsset, token: token) { value in
+            let downloaded = try await downloadAsset(dmgAsset) { value in
                 Task { @MainActor in
                     if case .downloading = self.phase {
                         self.phase = .downloading(progress: value, target: dmgAsset.name)
@@ -698,7 +585,7 @@ final class UpdaterManager: NSObject, ObservableObject {
             }
             defer { try? FileManager.default.removeItem(at: downloaded) }
             if let sumsAsset = update.release.assets.first(where: { $0.name == "SHA256SUMS.txt" }) {
-                let sumsURL = try await downloadAsset(sumsAsset, token: token)
+                let sumsURL = try await downloadAsset(sumsAsset)
                 defer { try? FileManager.default.removeItem(at: sumsURL) }
                 let sumsText = String(data: try Data(contentsOf: sumsURL), encoding: .utf8) ?? ""
                 guard let expected = CellDockReleaseComparison.parseSHA256(forAsset: dmgAsset.name, in: sumsText) else {

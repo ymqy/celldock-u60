@@ -79,8 +79,6 @@ STAGE_APP="$STAGE_DIR/CellDock.app"
 HELPER_RELATIVE="Contents/Library/PrivilegedHelperTools/CellDockNetworkHelper"
 VOWIFI_RUNTIME_RELATIVE="Contents/Library/PrivilegedHelperTools/CellDockVoWiFiRuntime"
 PLIST_RELATIVE="Contents/Library/LaunchDaemons/app.celldock.mac.network.helper.plist"
-SPARKLE_FRAMEWORK_RELATIVE="Contents/Frameworks/Sparkle.framework"
-SPARKLE_FRAMEWORK_SOURCE="$ROOT/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 cleanup() {
   /bin/rm -rf -- "$STAGE_DIR"
 }
@@ -88,7 +86,6 @@ trap cleanup EXIT
 
 mkdir -p \
   "$STAGE_APP/Contents/MacOS" \
-  "$STAGE_APP/Contents/Frameworks" \
   "$STAGE_APP/Contents/Resources" \
   "$STAGE_APP/Contents/Library/PrivilegedHelperTools" \
   "$STAGE_APP/Contents/Library/LaunchDaemons"
@@ -156,18 +153,6 @@ else
   print "Go toolchain not found; packaging without CellDockVoWiFiRuntime."
 fi
 
-if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" && -d "$BIN_DIR/Sparkle.framework" ]]; then
-  SPARKLE_FRAMEWORK_SOURCE="$BIN_DIR/Sparkle.framework"
-fi
-if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" && -d "$ROOT/.build/artifacts" ]]; then
-  SPARKLE_FRAMEWORK_SOURCE="$(find "$ROOT/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -type d -print -quit 2>/dev/null || true)"
-fi
-[[ -n "$SPARKLE_FRAMEWORK_SOURCE" && -d "$SPARKLE_FRAMEWORK_SOURCE" ]] || {
-  print -u2 "SwiftPM did not resolve the Sparkle framework."
-  exit 1
-}
-ditto "$SPARKLE_FRAMEWORK_SOURCE" "$STAGE_APP/$SPARKLE_FRAMEWORK_RELATIVE"
-
 xattr -cr "$STAGE_APP"
 # Hardened runtime only for real certificate identities; ad-hoc "-" builds
 # stay Gatekeeper-neutral.
@@ -175,24 +160,11 @@ CODESIGN_OPTIONS=()
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   CODESIGN_OPTIONS=(--options runtime --timestamp)
 fi
-SPARKLE_FRAMEWORK="$STAGE_APP/$SPARKLE_FRAMEWORK_RELATIVE"
-SPARKLE_VERSION="$SPARKLE_FRAMEWORK/Versions/B"
 if [[ -f "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE" ]]; then
   codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
     --identifier app.celldock.mac.vowifi.runtime \
     "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE"
 fi
-codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
-  "$SPARKLE_VERSION/XPCServices/Installer.xpc"
-codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
-  --preserve-metadata=entitlements \
-  "$SPARKLE_VERSION/XPCServices/Downloader.xpc"
-codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
-  "$SPARKLE_VERSION/Autoupdate"
-codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
-  "$SPARKLE_VERSION/Updater.app"
-codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
-  "$SPARKLE_FRAMEWORK"
 codesign --force --sign "$SIGN_IDENTITY" ${CODESIGN_OPTIONS[@]+"${CODESIGN_OPTIONS[@]}"} \
   --identifier app.celldock.mac.network.helper \
   "$STAGE_APP/$HELPER_RELATIVE"
@@ -215,10 +187,10 @@ for arch_checked in \
   }
 done
 
-# Only system libraries plus the bundled Sparkle framework may be linked.
+# Only system libraries may be linked.
 while IFS= read -r dependency; do
   case "$dependency" in
-    /System/Library/*|/usr/lib/*|@rpath/Sparkle.framework/*) ;;
+    /System/Library/*|/usr/lib/*) ;;
     *)
       print -u2 "Release app contains a non-system dynamic dependency: $dependency"
       exit 1

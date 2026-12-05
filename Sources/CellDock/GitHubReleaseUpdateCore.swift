@@ -1,11 +1,10 @@
 import CryptoKit
 import Foundation
-import Security
 
-// Pure Foundation + CryptoKit + Security helpers backing the native GitHub
-// Releases updater. This file intentionally avoids AppKit, SwiftUI, Sparkle,
-// and L10n so the self-test binaries (U60SelfTests / CellDockSelfTests) can
-// compile and unit-test it directly.
+// Pure Foundation + CryptoKit helpers backing the native GitHub Releases
+// updater. This file intentionally avoids AppKit, SwiftUI, and L10n so the
+// self-test binaries (U60SelfTests / CellDockSelfTests) can compile and
+// unit-test it directly.
 
 // MARK: - Semantic versions
 
@@ -248,52 +247,5 @@ enum CellDockReleaseComparison {
         guard publicKey.isValidSignature(signature, for: data) else {
             throw CellDockUpdateVerificationError.ed25519VerificationFailed
         }
-    }
-}
-
-// MARK: - Keychain storage for the GitHub PAT
-
-enum CellDockUpdateKeychain {
-    static let service = "app.celldock.mac.updater"
-    static let account = "github-pat"
-
-    private static var baseQuery: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-    }
-
-    static func loadToken() -> String? {
-        var query = baseQuery
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        let token = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return token.isEmpty ? nil : token
-    }
-
-    @discardableResult
-    static func saveToken(_ token: String) -> OSStatus {
-        let data = Data(token.utf8)
-        let existing = SecItemCopyMatching(baseQuery as CFDictionary, nil)
-        if existing == errSecSuccess {
-            return SecItemUpdate(
-                baseQuery as CFDictionary,
-                [kSecValueData as String: data] as CFDictionary
-            )
-        }
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        return SecItemAdd(addQuery as CFDictionary, nil)
-    }
-
-    @discardableResult
-    static func deleteToken() -> OSStatus {
-        SecItemDelete(baseQuery as CFDictionary)
     }
 }

@@ -56,8 +56,6 @@ struct CellDockSettingsView: View {
     @AppStorage("CallRecordingConsentAcknowledged.v1") private var recordingConsent = false
     @State private var selectedCategory: Category = .general
     @State private var didResolveInitialCategory = false
-    @State private var githubTokenInput = ""
-    @State private var isEditingGitHubToken = false
     @State private var isConfirmingVerificationAutoDelete = false
     @State private var isConfirmingAutomaticRecording = false
     @State private var microphoneAuthorizationStatus =
@@ -340,7 +338,7 @@ struct CellDockSettingsView: View {
                             set: { appState.setPresentationPrivacyEnabled($0) }
                         ))
                         .labelsHidden()
-                        .toggleStyle(.adaptiveGlass)
+                        .toggleStyle(.adaptiveGlass(showsLabel: false))
                     }
 
                     if appState.isPresentationPrivacyEnabled {
@@ -405,7 +403,7 @@ struct CellDockSettingsView: View {
                                 set: { appState.setLaunchAtLogin($0) }
                             ))
                             .labelsHidden()
-                            .toggleStyle(.adaptiveGlass)
+                            .toggleStyle(.adaptiveGlass(showsLabel: false))
                             .disabled(appState.launchAtLoginStatus == .unavailable)
                         }
                     }
@@ -434,7 +432,7 @@ struct CellDockSettingsView: View {
                             set: { appState.setHideMenuBarIconWhenDisconnected($0) }
                         ))
                         .labelsHidden()
-                        .toggleStyle(.adaptiveGlass)
+                        .toggleStyle(.adaptiveGlass(showsLabel: false))
                     }
                     .padding(16)
                 }
@@ -472,7 +470,7 @@ struct CellDockSettingsView: View {
                             set: { updaterManager.automaticallyChecksForUpdates = $0 }
                         ))
                         .labelsHidden()
-                        .toggleStyle(.adaptiveGlass)
+                        .toggleStyle(.adaptiveGlass(showsLabel: false))
                     }
                     .padding(16)
 
@@ -524,60 +522,6 @@ struct CellDockSettingsView: View {
                     .padding(.bottom, 14)
                 }
             }
-
-            settingsSection(title: L10n.tr("私有仓库认证")) {
-                VStack(spacing: 0) {
-                    settingRow(
-                        title: L10n.tr("GitHub 访问令牌"),
-                        detail: githubAuthDetail
-                    ) {
-                        HStack(spacing: 8) {
-                            if updaterManager.hasKeychainToken {
-                                Button(L10n.tr("清除")) {
-                                    updaterManager.clearKeychainToken()
-                                }
-                                .adaptiveGlassButton()
-                                .tint(.red)
-                            }
-                            Button(
-                                isEditingGitHubToken
-                                    ? L10n.tr("取消")
-                                    : (updaterManager.hasKeychainToken
-                                        ? L10n.tr("修改令牌")
-                                        : L10n.tr("配置令牌"))
-                            ) {
-                                isEditingGitHubToken.toggle()
-                                if !isEditingGitHubToken {
-                                    githubTokenInput = ""
-                                }
-                            }
-                            .adaptiveGlassButton()
-                        }
-                    }
-                    .padding(16)
-
-                    if isEditingGitHubToken {
-                        HStack(spacing: 10) {
-                            SecureField(L10n.tr("GitHub 访问令牌"), text: $githubTokenInput)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 360)
-                            Button(L10n.tr("保存")) {
-                                updaterManager.saveKeychainToken(githubTokenInput)
-                                githubTokenInput = ""
-                                isEditingGitHubToken = false
-                            }
-                            .adaptiveGlassButton()
-                            .disabled(
-                                githubTokenInput
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty
-                            )
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
-                    }
-                }
-            }
         }
     }
 
@@ -587,15 +531,6 @@ struct CellDockSettingsView: View {
         formatter.timeStyle = .short
         return formatter
     }()
-
-    private var githubAuthDetail: String {
-        switch updaterManager.authSource {
-        case .keychain: return L10n.tr("已使用钥匙串令牌")
-        case .environment: return L10n.tr("已检测到环境变量令牌")
-        case .ghCLI: return L10n.tr("已自动复用本机 GitHub CLI 登录态")
-        case .none: return L10n.tr("未配置访问令牌（私有仓库检查更新需要）")
-        }
-    }
 
     @ViewBuilder
     private var updatePhaseCard: some View {
@@ -745,7 +680,7 @@ struct CellDockSettingsView: View {
                         }
                     ))
                     .labelsHidden()
-                    .toggleStyle(.adaptiveGlass)
+                    .toggleStyle(.adaptiveGlass(showsLabel: false))
                 }
                 .padding(16)
             }
@@ -767,7 +702,7 @@ struct CellDockSettingsView: View {
                             }
                         ))
                         .labelsHidden()
-                        .toggleStyle(.adaptiveGlass)
+                        .toggleStyle(.adaptiveGlass(showsLabel: false))
                     }
 
                     inlineCallout(
@@ -806,7 +741,7 @@ struct CellDockSettingsView: View {
                     set: { smsForwarding.setEnabled($0, for: channel) }
                 ))
                 .labelsHidden()
-                .toggleStyle(.adaptiveGlass)
+                .toggleStyle(.adaptiveGlass(showsLabel: false))
 
                 Button(L10n.tr("配置…")) {
                     presentedForwardingChannel = channel

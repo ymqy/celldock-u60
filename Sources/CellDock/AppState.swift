@@ -3488,7 +3488,12 @@ final class AppState: ObservableObject {
     }
 
     func quit() {
-        NSApplication.shared.terminate(nil)
+        let timer = Timer(timeInterval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                NSApplication.shared.terminate(nil)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func dismissTransientMessage() {

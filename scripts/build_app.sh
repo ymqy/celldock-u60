@@ -106,8 +106,6 @@ PUBLISH_ZIP="$OUTPUT_DIR/.CellDock-$VERSION-$ARCHIVE_ARCH$ARCHIVE_SUFFIX.$$.zip"
 STAGE_DIR="$(mktemp -d /tmp/CellDock-build.XXXXXX)"
 STAGE_PACKAGE_DIR="$STAGE_DIR/package"
 STAGE_APP="$STAGE_PACKAGE_DIR/CellDock.app"
-SPARKLE_FRAMEWORK_SOURCE="$ROOT/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
-SPARKLE_FRAMEWORK_RELATIVE="Contents/Frameworks/Sparkle.framework"
 STAGE_ZIP="$STAGE_DIR/CellDock-$VERSION-$ARCHIVE_ARCH$ARCHIVE_SUFFIX.zip"
 VERIFY_DIR="$STAGE_DIR/verify"
 VERIFY_APP="$VERIFY_DIR/CellDock.app"
@@ -156,7 +154,6 @@ BIN_DIR="$(swift build --disable-sandbox -Xswiftc -disable-sandbox \
 mkdir -p "$OUTPUT_DIR"
 mkdir -p \
   "$STAGE_APP/Contents/MacOS" \
-  "$STAGE_APP/Contents/Frameworks" \
   "$STAGE_APP/Contents/Resources" \
   "$STAGE_APP/Contents/Library/PrivilegedHelperTools" \
   "$STAGE_APP/Contents/Library/LaunchDaemons"
@@ -203,47 +200,14 @@ lipo -create \
   -output "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE"
 chmod 0755 "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE"
 cp "$ROOT/Resources/app.celldock.mac.network.helper.plist" "$STAGE_APP/$PLIST_RELATIVE"
-[[ -d "$SPARKLE_FRAMEWORK_SOURCE" ]] || {
-  print -u2 "SwiftPM did not resolve the Sparkle framework."
-  exit 1
-}
-ditto "$SPARKLE_FRAMEWORK_SOURCE" "$STAGE_APP/$SPARKLE_FRAMEWORK_RELATIVE"
 
 xattr -cr "$STAGE_APP"
-SPARKLE_FRAMEWORK="$STAGE_APP/$SPARKLE_FRAMEWORK_RELATIVE"
-SPARKLE_VERSION="$SPARKLE_FRAMEWORK/Versions/B"
 codesign \
   --force \
   --sign "$SIGN_IDENTITY" \
   "${CODESIGN_OPTIONS[@]}" \
   --identifier app.celldock.mac.vowifi.runtime \
   "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE"
-codesign \
-  --force \
-  --sign "$SIGN_IDENTITY" \
-  "${CODESIGN_OPTIONS[@]}" \
-  "$SPARKLE_VERSION/XPCServices/Installer.xpc"
-codesign \
-  --force \
-  --sign "$SIGN_IDENTITY" \
-  "${CODESIGN_OPTIONS[@]}" \
-  --preserve-metadata=entitlements \
-  "$SPARKLE_VERSION/XPCServices/Downloader.xpc"
-codesign \
-  --force \
-  --sign "$SIGN_IDENTITY" \
-  "${CODESIGN_OPTIONS[@]}" \
-  "$SPARKLE_VERSION/Autoupdate"
-codesign \
-  --force \
-  --sign "$SIGN_IDENTITY" \
-  "${CODESIGN_OPTIONS[@]}" \
-  "$SPARKLE_VERSION/Updater.app"
-codesign \
-  --force \
-  --sign "$SIGN_IDENTITY" \
-  "${CODESIGN_OPTIONS[@]}" \
-  "$SPARKLE_FRAMEWORK"
 codesign \
   --force \
   --sign "$SIGN_IDENTITY" \
@@ -262,11 +226,6 @@ codesign \
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
 for signed_code in \
-  "$SPARKLE_VERSION/XPCServices/Installer.xpc" \
-  "$SPARKLE_VERSION/XPCServices/Downloader.xpc" \
-  "$SPARKLE_VERSION/Autoupdate" \
-  "$SPARKLE_VERSION/Updater.app" \
-  "$SPARKLE_FRAMEWORK" \
   "$STAGE_APP/$VOWIFI_RUNTIME_RELATIVE" \
   "$STAGE_APP/$HELPER_RELATIVE" \
   "$STAGE_APP"; do
@@ -295,11 +254,9 @@ VERIFY_BINARY="$VERIFY_APP/Contents/MacOS/CellDock"
 VERIFY_HELPER="$VERIFY_APP/$HELPER_RELATIVE"
 VERIFY_VOWIFI_RUNTIME="$VERIFY_APP/$VOWIFI_RUNTIME_RELATIVE"
 VERIFY_PLIST="$VERIFY_APP/$PLIST_RELATIVE"
-VERIFY_SPARKLE="$VERIFY_APP/$SPARKLE_FRAMEWORK_RELATIVE"
 codesign --verify --deep --strict --verbose=2 "$VERIFY_APP"
 codesign --verify --strict --verbose=2 "$VERIFY_HELPER"
 codesign --verify --strict --verbose=2 "$VERIFY_VOWIFI_RUNTIME"
-codesign --verify --deep --strict --verbose=2 "$VERIFY_SPARKLE"
 if [[ "$SIGNING_MODE" != development ]]; then
   for hardened_code in "$VERIFY_APP" "$VERIFY_HELPER" "$VERIFY_VOWIFI_RUNTIME"; do
     HARDENED_SIGNING_INFO="$(codesign -dvv "$hardened_code" 2>&1)"
@@ -486,7 +443,7 @@ done
 
 while IFS= read -r dependency; do
   case "$dependency" in
-    /System/Library/*|/usr/lib/*|@rpath/Sparkle.framework/*) ;;
+    /System/Library/*|/usr/lib/*) ;;
     *)
       print -u2 "Archive contains a non-system dynamic dependency: $dependency"
       exit 1

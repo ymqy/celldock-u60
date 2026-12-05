@@ -82,20 +82,62 @@ struct AdaptiveGlassContainer<Content: View>: View {
 }
 
 struct AdaptiveGlassToggleStyle: ToggleStyle {
-    @Environment(\.isEnabled) private var isEnabled
+    var showsLabel: Bool = true
 
     func makeBody(configuration: Configuration) -> some View {
+        if #available(macOS 15.0, *) {
+            AdaptiveGlassVisibilityAwareToggleBody(
+                configuration: configuration,
+                explicitlyShowsLabel: showsLabel
+            )
+        } else {
+            AdaptiveGlassToggleBody(
+                configuration: configuration,
+                showsLabel: showsLabel
+            )
+        }
+    }
+}
+
+@available(macOS 15.0, *)
+private struct AdaptiveGlassVisibilityAwareToggleBody: View {
+    @Environment(\.labelsVisibility) private var labelsVisibility
+
+    let configuration: ToggleStyle.Configuration
+    let explicitlyShowsLabel: Bool
+
+    var body: some View {
+        AdaptiveGlassToggleBody(
+            configuration: configuration,
+            showsLabel: explicitlyShowsLabel && labelsVisibility != .hidden
+        )
+    }
+}
+
+private struct AdaptiveGlassToggleBody: View {
+    @Environment(\.isEnabled) private var isEnabled
+
+    let configuration: ToggleStyle.Configuration
+    let showsLabel: Bool
+
+    var body: some View {
         Button {
             withAnimation(.smooth(duration: 0.22)) {
                 configuration.isOn.toggle()
             }
         } label: {
-            HStack(spacing: 10) {
-                configuration.label
+            Group {
+                if showsLabel {
+                    HStack(spacing: 10) {
+                        configuration.label
 
-                Spacer(minLength: 0)
+                        Spacer(minLength: 0)
 
-                AdaptiveGlassToggleTrack(isOn: configuration.isOn)
+                        AdaptiveGlassToggleTrack(isOn: configuration.isOn)
+                    }
+                } else {
+                    AdaptiveGlassToggleTrack(isOn: configuration.isOn)
+                }
             }
             .contentShape(Rectangle())
         }
@@ -168,6 +210,10 @@ private struct AdaptiveGlassToggleTrack: View {
 extension ToggleStyle where Self == AdaptiveGlassToggleStyle {
     static var adaptiveGlass: AdaptiveGlassToggleStyle {
         AdaptiveGlassToggleStyle()
+    }
+
+    static func adaptiveGlass(showsLabel: Bool) -> AdaptiveGlassToggleStyle {
+        AdaptiveGlassToggleStyle(showsLabel: showsLabel)
     }
 }
 

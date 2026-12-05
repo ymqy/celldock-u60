@@ -1531,7 +1531,7 @@ struct SIMManagementView: View {
 
             Toggle("开启接收来电", isOn: incomingCallsBinding)
                 .labelsHidden()
-                .toggleStyle(.adaptiveGlass)
+                .toggleStyle(.adaptiveGlass(showsLabel: false))
                 .disabled(!canChangeIncomingCalls)
                 .accessibilityIdentifier("SIMManagementIncomingCallsToggle")
                 .help(L10n.tr("控制模块是否接收运营商来电"))
@@ -1578,7 +1578,7 @@ struct SIMManagementView: View {
 
             Toggle(L10n.tr("开启语音通话"), isOn: voiceCallsBinding)
                 .labelsHidden()
-                .toggleStyle(.adaptiveGlass)
+                .toggleStyle(.adaptiveGlass(showsLabel: false))
                 .disabled(!canChangeVoiceCalls)
                 .accessibilityIdentifier("SIMManagementVoiceCallsToggle")
                 .help(L10n.tr("控制模块固件是否允许语音通话"))
