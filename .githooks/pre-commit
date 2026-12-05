@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if git diff --cached --name-only | grep -qE '^(Sources/|Resources/Localization/|scripts/check_localizations\.py)'; then
+    echo "Running localization check..."
+    python3 scripts/check_localizations.py
+fi
